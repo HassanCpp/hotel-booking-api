@@ -13,7 +13,18 @@ interface LogActivityParams {
 
 export async function logActivity(params: LogActivityParams): Promise<void> {
   try {
-    await ActivityLog.create(params);
+    const safeParams: any = { ...params };
+    if (params.actorId && Types.ObjectId.isValid(params.actorId)) {
+      safeParams.actorId = new Types.ObjectId(params.actorId);
+    } else {
+      safeParams.actorId = new Types.ObjectId();
+    }
+    if (params.targetId && Types.ObjectId.isValid(params.targetId)) {
+      safeParams.targetId = new Types.ObjectId(params.targetId);
+    } else {
+      safeParams.targetId = new Types.ObjectId();
+    }
+    await ActivityLog.create(safeParams);
   } catch (err) {
     console.error('[ActivityLog] Failed to write activity log:', err);
     // Don't throw — activity logging should never break the main flow

@@ -4,6 +4,7 @@ import { Types } from 'mongoose';
 import { Property } from '../../models/Property';
 import { RoomType } from '../../models/RoomType';
 import { Booking } from '../../models/Booking';
+import { User } from '../../models/User';
 import { checkAvailability, reserveRooms, releaseRooms } from '../../utils/availability';
 import { calculateStayPricing, normalizeDate } from '../../utils/rateEngine';
 import { generateBookingReference } from '../../utils/bookingReference';
@@ -454,6 +455,19 @@ export const executeReservationTool = tool(
       const dOut = normalizeDate(checkOut);
       const nights = Math.max(1, Math.round((dOut.getTime() - dIn.getTime()) / (1000 * 60 * 60 * 24)));
 
+      // Link to registered guest user account if exists
+      let guestUserId: Types.ObjectId | undefined = undefined;
+      const cleanGuestEmail = guest.email.toLowerCase().trim();
+      const existingUser = await User.findOne({
+        $or: [
+          { email: cleanGuestEmail },
+          { email: { $regex: new RegExp(`^${cleanGuestEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+        ],
+      });
+      if (existingUser) {
+        guestUserId = existingUser._id;
+      }
+
       const booking = await Booking.create({
         bookingReference,
         idempotencyKey: idKey,
@@ -462,9 +476,10 @@ export const executeReservationTool = tool(
         roomTypeId: roomType._id,
         guest: {
           fullName: guest.fullName.trim(),
-          email: guest.email.toLowerCase().trim(),
+          email: cleanGuestEmail,
           phone: guest.phone.trim(),
           nationality: guest.nationality || 'Unspecified',
+          guestUserId,
         },
         checkIn: dIn,
         checkOut: dOut,
@@ -473,7 +488,7 @@ export const executeReservationTool = tool(
         adults: Math.max(1, adults),
         children: Math.max(0, children),
         pricing,
-        status: 'CONFIRMED',
+        status: 'PENDING',
         paymentStatus: 'UNPAID',
         paymentMethod: 'CARD_ON_ARRIVAL',
         source: 'AGENT',
@@ -496,7 +511,7 @@ export const executeReservationTool = tool(
         totalAmount: pricing.totalAmount,
         currency: pricing.currency,
         voucherUrl: `/guest/bookings/${booking._id}/voucher`,
-        message: `Reservation confirmed successfully! Reference code is ${booking.bookingReference}.`,
+        message: `Reservation request received and pending confirmation! Reference code is ${booking.bookingReference}. Your reservation has been recorded with status PENDING and is awaiting hotel administration approval. You can track it under 'My Reservations'.`,
       });
     } catch (err: any) {
       return JSON.stringify({ error: err.message || 'Error executing reservation.' });
@@ -535,10 +550,14 @@ export const lookupReservationTool = tool(
     try {
       const cleanRef = bookingReference.toUpperCase().trim();
       const cleanEmail = guestEmail.toLowerCase().trim();
+      const escapedEmail = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
       const booking = await Booking.findOne({
         bookingReference: cleanRef,
-        'guest.email': cleanEmail,
+        $or: [
+          { 'guest.email': cleanEmail },
+          { 'guest.email': { $regex: new RegExp(`^${escapedEmail}$`, 'i') } },
+        ],
       })
         .populate('propertyId', 'name slug address coverImage')
         .populate('roomTypeId', 'name code category')

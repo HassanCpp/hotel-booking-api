@@ -8,7 +8,7 @@ import { User } from '../../models/User';
 import { Property } from '../../models/Property';
 import { Policy } from '../../models/Policy';
 import { RoomType } from '../../models/RoomType';
-import { Booking } from '../../models/Booking';
+import { Booking, BookingStatus } from '../../models/Booking';
 import { Availability } from '../../models/Availability';
 import { RatePlan } from '../../models/RatePlan';
 import { PromoCode } from '../../models/PromoCode';
@@ -1090,6 +1090,23 @@ export class PortalController {
       const checkOutDate = normalizeDate(body.checkOut);
       const nights = Math.max(1, Math.round((checkOutDate.getTime() - checkInDate.getTime()) / 86400000));
 
+      // Resolve guestUserId if guest email matches an existing account
+      let guestUserId: Types.ObjectId | undefined = undefined;
+      if (body.guest?.email) {
+        const cleanEmail = body.guest.email.toLowerCase().trim();
+        const existingUser = await User.findOne({
+          $or: [
+            { email: cleanEmail },
+            { email: { $regex: new RegExp(`^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+          ],
+        });
+        if (existingUser) {
+          guestUserId = existingUser._id;
+        }
+      }
+
+      const initialStatus: BookingStatus = body.source === 'WALK_IN' ? 'CHECKED_IN' : 'PENDING';
+
       const booking = await Booking.create({
         bookingReference,
         propertyId: property._id,
@@ -1101,6 +1118,7 @@ export class PortalController {
           phone: body.guest.phone,
           nationality: body.guest.nationality,
           identityDocument: body.guest.identityDocument,
+          guestUserId,
         },
         checkIn: checkInDate,
         checkOut: checkOutDate,
@@ -1109,7 +1127,7 @@ export class PortalController {
         adults: body.adults,
         children: body.children,
         pricing,
-        status: body.source === 'WALK_IN' ? 'CHECKED_IN' : 'CONFIRMED',
+        status: initialStatus,
         paymentStatus: body.paymentStatus,
         paymentMethod: body.paymentMethod,
         source: body.source,

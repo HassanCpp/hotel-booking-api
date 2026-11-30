@@ -27,6 +27,7 @@ export const BookingState = Annotation.Root({
   propertyId: Annotation<string | undefined>,
   propertyName: Annotation<string | undefined>,
   sessionId: Annotation<string>,
+  authUser: Annotation<{ id?: string; email?: string; fullName?: string } | undefined>,
 });
 
 /**
@@ -37,21 +38,29 @@ const checkpointer = new MemorySaver();
 /**
  * Constructs a prompt grounding the booking concierge across all marketplace properties
  */
-function buildBookingSystemPrompt(propertyName?: string, propertyId?: string): string {
+function buildBookingSystemPrompt(
+  propertyName?: string,
+  propertyId?: string,
+  authUser?: { id?: string; email?: string; fullName?: string }
+): string {
   const todayStr = new Date().toISOString().split('T')[0];
   const activeFocus = propertyName && propertyName !== 'All Marketplace Stays'
     ? `You are currently focusing on "${propertyName}" (ID: ${propertyId}), but you have full platform-wide knowledge of all hotels and properties on our marketplace.`
     : `You are the master AI Concierge & Booking Assistant for our luxury Hotel Marketplace platform. You have complete knowledge of all participating hotels, destinations, room inventory, and policies.`;
 
+  const guestIdentity = authUser?.email
+    ? `\nCURRENT AUTHENTICATED GUEST: ${authUser.fullName || 'Guest'} (${authUser.email}). If they ask to book and do not provide different details, you may default to their name and email for "execute_reservation". All new bookings are submitted with status PENDING for hotel approval.`
+    : `\nNEW RESERVATION WORKFLOW: All bookings are created with status PENDING awaiting hotel administration approval. You must obtain guest Full Name, Email, and Phone before executing reservation.`;
+
   return `${activeFocus}
-Today's Date: ${todayStr}.
+Today's Date: ${todayStr}.${guestIdentity}
 
 YOUR CORE CAPABILITIES & DOMAIN TOOLS:
 1. "discover_marketplace_properties": Discover and filter hotels by city (e.g. Lahore, Tokyo, Dubai), amenities (pool, wifi, pets), price, or keyword. Always call this when a guest asks what hotels are available, wants recommendations, or asks to compare properties.
 2. "ask_property_policies_rag": Query verified hotel policies, house rules, dining hours, pool facilities, pet rules, parking, and Wi-Fi credentials across any or all properties.
 3. "check_room_availability": Check available room types, unit counts, and live rates for requested stay dates and occupancy for any hotel. Always call this when dates or booking intentions are discussed.
 4. "calculate_stay_quote": Calculate exact stay pricing (rates, taxes, discounts, promo codes like SUMMER2026).
-5. "execute_reservation": Atomically create a direct reservation once guest contact details (Full Name, Email, Phone) and room selection are confirmed. Always pass a unique idempotencyKey.
+5. "execute_reservation": Atomically create a reservation once guest contact details (Full Name, Email, Phone) and room selection are confirmed. Always pass a unique idempotencyKey. Note: Reservations are registered as PENDING and will appear in 'My Reservations' pending hotel admin approval.
 6. "lookup_reservation": Check reservation status using booking reference (e.g. BK-XXXX) and guest email.
 7. "cancel_reservation": Safely cancel a reservation and release inventory.
 
@@ -76,7 +85,8 @@ async function callBookingModel(state: typeof BookingState.State) {
 
   const systemPrompt = buildBookingSystemPrompt(
     state.propertyName || 'All Marketplace Stays',
-    state.propertyId || ''
+    state.propertyId || '',
+    state.authUser
   );
 
   const messages: BaseMessage[] = [new SystemMessage(systemPrompt), ...state.messages];
@@ -113,6 +123,7 @@ export interface ProcessBookingParams {
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   clientIp?: string;
   userAgent?: string;
+  authenticatedUser?: { id?: string; email?: string; fullName?: string };
 }
 
 export interface ProcessBookingResponse {
@@ -167,6 +178,7 @@ export class BookingGraphService {
         propertyId: property ? property._id.toString() : undefined,
         propertyName,
         sessionId,
+        authUser: params.authenticatedUser,
       },
       config
     );

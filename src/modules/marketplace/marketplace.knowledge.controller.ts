@@ -167,6 +167,15 @@ export class MarketplaceKnowledgeController {
         '127.0.0.1';
       const userAgent = req.headers['user-agent'] || 'Web Client';
 
+      const authReq = req as AuthRequest;
+      const authenticatedUser = authReq.user
+        ? {
+            id: authReq.user.id,
+            email: authReq.user.email,
+            fullName: authReq.user.fullName,
+          }
+        : undefined;
+
       const { BookingGraphService } = await import('../../services/ai/booking-graph.service');
 
       const result = await BookingGraphService.processGuestMessage({
@@ -176,6 +185,7 @@ export class MarketplaceKnowledgeController {
         history: Array.isArray(history) ? history : [],
         clientIp,
         userAgent,
+        authenticatedUser,
       });
 
       res.status(200).json({

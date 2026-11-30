@@ -650,7 +650,7 @@ export class MarketplaceController {
    * Create a new marketplace booking (Guest Checkout).
    */
   static async createBooking(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
-    const idempotencyKey = req.headers['x-idempotency-key'] as string;
+    const idempotencyKey = req.headers?.['x-idempotency-key'] as string | undefined;
 
     // Sweep expired pending bookings before proceeding
     expireAbandonedPendingBookings().catch(() => {});
@@ -803,13 +803,20 @@ export class MarketplaceController {
 
       // 5. Resolve guest user ID (from auth header or existing account)
       let guestUserId: Types.ObjectId | undefined = req.user?.id ? new Types.ObjectId(req.user.id) : undefined;
+      const cleanGuestEmail = body.guest?.email ? body.guest.email.toLowerCase().trim() : '';
+
       if (!guestUserId && body.createAccount && body.password) {
-        const existingUser = await User.findOne({ email: body.guest.email.toLowerCase() });
+        const existingUser = await User.findOne({
+          $or: [
+            { email: cleanGuestEmail },
+            { email: { $regex: new RegExp(`^${cleanGuestEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+          ],
+        });
         if (!existingUser) {
           const passwordHash = await bcrypt.hash(body.password, 12);
           const newUser = await User.create({
-            fullName: body.guest.fullName,
-            email: body.guest.email.toLowerCase(),
+            fullName: body.guest.fullName.trim(),
+            email: cleanGuestEmail,
             passwordHash,
             role: 'GUEST',
             status: 'ACTIVE',
@@ -821,8 +828,13 @@ export class MarketplaceController {
         } else {
           guestUserId = existingUser._id;
         }
-      } else if (!guestUserId && body.guest.email) {
-        const existingUser = await User.findOne({ email: body.guest.email.toLowerCase() });
+      } else if (!guestUserId && cleanGuestEmail) {
+        const existingUser = await User.findOne({
+          $or: [
+            { email: cleanGuestEmail },
+            { email: { $regex: new RegExp(`^${cleanGuestEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+          ],
+        });
         if (existingUser) {
           guestUserId = existingUser._id;
         }
@@ -836,6 +848,7 @@ export class MarketplaceController {
         roomTypeId: roomType._id,
         guest: {
           ...body.guest,
+          email: cleanGuestEmail,
           guestUserId,
         },
         checkIn: checkInDate,

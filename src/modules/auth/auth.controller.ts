@@ -34,6 +34,7 @@ export class AuthController {
         data: {
           user,
           accessToken,
+          refreshToken,
         },
       });
     } catch (error) {
@@ -43,7 +44,11 @@ export class AuthController {
 
   static async refresh(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const refreshToken = req.cookies?.refreshToken || req.body?.refreshToken;
+      const refreshToken =
+        req.body?.refreshToken ||
+        req.cookies?.refreshToken ||
+        (req.headers['x-refresh-token'] as string);
+
       if (!refreshToken) {
         throw new AppError('Refresh token required', 401, 'REFRESH_TOKEN_REQUIRED');
       }
@@ -54,6 +59,7 @@ export class AuthController {
         success: true,
         data: {
           accessToken,
+          refreshToken,
           user,
         },
       });
@@ -172,6 +178,7 @@ export class AuthController {
             nationality: user.nationality,
           },
           accessToken,
+          refreshToken,
         },
       });
     } catch (error) {

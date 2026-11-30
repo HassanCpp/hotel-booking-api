@@ -2,6 +2,7 @@ import { Response, NextFunction } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
+import { Types } from 'mongoose';
 import { AuthRequest } from '../../types/auth.types';
 import { User } from '../../models/User';
 import { Booking } from '../../models/Booking';
@@ -13,6 +14,13 @@ import { AppError } from '../../middleware/errorHandler';
 import { env } from '../../config/env';
 import { releaseRooms } from '../../utils/availability';
 import { recalculatePropertyRatings } from '../../utils/reviewAggregation';
+
+const getAuthCookieOptions = (maxAge?: number) => ({
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: (process.env.NODE_ENV === 'production' ? 'none' : 'lax') as 'none' | 'lax',
+  ...(maxAge ? { maxAge } : {}),
+});
 
 export class GuestController {
   /**
@@ -54,17 +62,26 @@ export class GuestController {
         { 'guest.guestUserId': user._id }
       );
 
-      const token = jwt.sign(
+      const accessToken = jwt.sign(
         { userId: user._id.toString(), role: 'GUEST' },
         env.JWT_ACCESS_SECRET,
-        { expiresIn: '7d' }
+        { expiresIn: (env.JWT_ACCESS_EXPIRES_IN || '7d') as any }
       );
+
+      const refreshToken = jwt.sign(
+        { userId: user._id.toString(), role: 'GUEST' },
+        env.JWT_REFRESH_SECRET,
+        { expiresIn: (env.JWT_REFRESH_EXPIRES_IN || '7d') as any }
+      );
+
+      res.cookie('refreshToken', refreshToken, getAuthCookieOptions(7 * 24 * 60 * 60 * 1000));
 
       res.status(201).json({
         success: true,
         data: {
-          token,
-          accessToken: token,
+          token: accessToken,
+          accessToken,
+          refreshToken,
           user: {
             id: user._id,
             email: user.email,
@@ -86,12 +103,49 @@ export class GuestController {
    */
   static async getMyBookings(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      const userId = req.user!.id;
-      const userEmail = req.user!.email;
+      const userId = req.user?.id;
+      const userEmail = req.user?.email;
 
-      const bookings = await Booking.find({
-        $or: [{ 'guest.guestUserId': userId }, { 'guest.email': userEmail }],
-      })
+      if (!userId && !userEmail) {
+        throw new AppError('Unauthorized', 401, 'UNAUTHORIZED');
+      }
+
+      const orConditions: any[] = [];
+      if (userId && Types.ObjectId.isValid(userId)) {
+        orConditions.push({ 'guest.guestUserId': new Types.ObjectId(userId) });
+        orConditions.push({ 'guest.guestUserId': userId });
+      }
+      if (userEmail) {
+        const cleanEmail = userEmail.toLowerCase().trim();
+        orConditions.push({ 'guest.email': cleanEmail });
+        const escaped = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        orConditions.push({ 'guest.email': { $regex: new RegExp(`^${escaped}$`, 'i') } });
+
+        // Auto-heal: Link any unlinked bookings matching this email to this user account
+        if (userId && Types.ObjectId.isValid(userId)) {
+          await Booking.updateMany(
+            {
+              $and: [
+                {
+                  $or: [
+                    { 'guest.email': cleanEmail },
+                    { 'guest.email': { $regex: new RegExp(`^${escaped}$`, 'i') } },
+                  ],
+                },
+                {
+                  $or: [
+                    { 'guest.guestUserId': { $exists: false } },
+                    { 'guest.guestUserId': null },
+                  ],
+                },
+              ],
+            },
+            { $set: { 'guest.guestUserId': new Types.ObjectId(userId) } }
+          );
+        }
+      }
+
+      const bookings = await Booking.find({ $or: orConditions })
         .populate('propertyId', 'name slug coverImage starRating address averageRating')
         .populate('roomTypeId', 'name category images')
         .sort({ createdAt: -1 })
@@ -99,7 +153,9 @@ export class GuestController {
 
       res.status(200).json({
         success: true,
-        data: { bookings },
+        data: {
+          bookings,
+        },
       });
     } catch (error) {
       next(error);
@@ -112,12 +168,24 @@ export class GuestController {
   static async getBookingDetail(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      const userId = req.user!.id;
-      const userEmail = req.user!.email;
+      const userId = req.user?.id;
+      const userEmail = req.user?.email;
+
+      const orConditions: any[] = [];
+      if (userId && Types.ObjectId.isValid(userId)) {
+        orConditions.push({ 'guest.guestUserId': new Types.ObjectId(userId) });
+        orConditions.push({ 'guest.guestUserId': userId });
+      }
+      if (userEmail) {
+        const cleanEmail = userEmail.toLowerCase().trim();
+        orConditions.push({ 'guest.email': cleanEmail });
+        const escaped = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        orConditions.push({ 'guest.email': { $regex: new RegExp(`^${escaped}$`, 'i') } });
+      }
 
       const booking = await Booking.findOne({
         _id: id,
-        $or: [{ 'guest.guestUserId': userId }, { 'guest.email': userEmail }],
+        ...(orConditions.length > 0 ? { $or: orConditions } : {}),
       })
         .populate('propertyId')
         .populate('roomTypeId')
@@ -144,12 +212,24 @@ export class GuestController {
     try {
       const { id } = req.params;
       const { reason } = req.body;
-      const userId = req.user!.id;
-      const userEmail = req.user!.email;
+      const userId = req.user?.id;
+      const userEmail = req.user?.email;
+
+      const orConditions: any[] = [];
+      if (userId && Types.ObjectId.isValid(userId)) {
+        orConditions.push({ 'guest.guestUserId': new Types.ObjectId(userId) });
+        orConditions.push({ 'guest.guestUserId': userId });
+      }
+      if (userEmail) {
+        const cleanEmail = userEmail.toLowerCase().trim();
+        orConditions.push({ 'guest.email': cleanEmail });
+        const escaped = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        orConditions.push({ 'guest.email': { $regex: new RegExp(`^${escaped}$`, 'i') } });
+      }
 
       const booking = await Booking.findOne({
         _id: id,
-        $or: [{ 'guest.guestUserId': userId }, { 'guest.email': userEmail }],
+        ...(orConditions.length > 0 ? { $or: orConditions } : {}),
       });
 
       if (!booking) {
