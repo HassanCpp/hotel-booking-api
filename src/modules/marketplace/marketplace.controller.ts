@@ -19,6 +19,7 @@ import { generateBookingReference } from '../../utils/bookingReference';
 import { sendBookingConfirmationEmail } from '../../utils/email';
 import { logActivity } from '../../utils/logActivity';
 import { FeaturedDestination } from '../../models/FeaturedDestination';
+import { NewsletterSubscriber } from '../../models/NewsletterSubscriber';
 import { resolveVisitorLocation } from '../../utils/geo';
 import { expireAbandonedPendingBookings } from '../../utils/bookingExpiry';
 
@@ -49,9 +50,14 @@ export class MarketplaceController {
       const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 12));
       const skip = (pageNum - 1) * limitNum;
 
-      // 1. Get all active HotelAccounts
-      const activeHotels = await HotelAccount.find({ status: 'ACTIVE' }).select('_id').lean();
+      // 1. Get all active HotelAccounts with currencies
+      const activeHotels = await HotelAccount.find({ status: 'ACTIVE' })
+        .select('_id currency')
+        .lean();
       const activeHotelIds = activeHotels.map((h) => h._id);
+      const currencyMap = new Map<string, string>(
+        activeHotels.map((h) => [h._id.toString(), h.currency || 'PKR'])
+      );
 
       // 2. Build property query
       const query: any = {
@@ -95,15 +101,20 @@ export class MarketplaceController {
         sort = { createdAt: -1 };
       }
 
-      // Find matching properties
-      const totalCount = await Property.countDocuments(query);
-      const properties = await Property.find(query)
-        .sort(sort)
-        .skip(skip)
-        .limit(limitNum)
-        .lean();
+      const needsPostEnrichFilterOrSort =
+        Boolean(checkIn && checkOut) ||
+        Boolean(minPrice || maxPrice) ||
+        sortBy === 'price_low' ||
+        sortBy === 'price_high';
 
-      // Enrich properties with starting price and room availability
+      // Find matching properties
+      let propertiesQuery = Property.find(query).sort(sort);
+      if (!needsPostEnrichFilterOrSort) {
+        propertiesQuery = propertiesQuery.skip(skip).limit(limitNum);
+      }
+      const properties = await propertiesQuery.lean();
+
+      // Enrich properties with starting price, currency, and room availability
       const enrichedProperties = await Promise.all(
         properties.map(async (prop) => {
           const roomQuery: any = {
@@ -153,6 +164,7 @@ export class MarketplaceController {
 
           return {
             ...prop,
+            currency: currencyMap.get(prop.hotelAccountId?.toString() || '') || 'PKR',
             startingPrice,
             availableRoomTypesCount,
             isAvailableForDates: checkIn && checkOut ? availableRoomTypesCount > 0 : true,
@@ -182,15 +194,22 @@ export class MarketplaceController {
         finalResults.sort((a, b) => b.startingPrice - a.startingPrice);
       }
 
+      const totalCount = needsPostEnrichFilterOrSort
+        ? finalResults.length
+        : await Property.countDocuments(query);
+      const paginatedResults = needsPostEnrichFilterOrSort
+        ? finalResults.slice(skip, skip + limitNum)
+        : finalResults;
+
       res.status(200).json({
         success: true,
         data: {
-          properties: finalResults,
+          properties: paginatedResults,
           pagination: {
             page: pageNum,
             limit: limitNum,
             totalCount,
-            totalPages: Math.ceil(totalCount / limitNum),
+            totalPages: Math.max(1, Math.ceil(totalCount / limitNum)),
           },
         },
       });
@@ -249,11 +268,18 @@ export class MarketplaceController {
       const childNum = Math.max(0, parseInt(children, 10) || 0);
       const roomNum = Math.max(1, parseInt(rooms, 10) || 1);
 
+      const hotel = await HotelAccount.findById(property.hotelAccountId)
+        .select('currency')
+        .lean();
+      const hotelCurrency = hotel?.currency || 'PKR';
+
       const allRooms = await RoomType.find({
         propertyId: property._id,
         isActive: true,
         'maxOccupancy.adults': { $gte: adultNum },
-      }).lean();
+      })
+        .sort({ basePricePerNight: 1 })
+        .lean();
 
       // If dates are provided, evaluate live availability and pricing
       const results = await Promise.all(
@@ -298,7 +324,7 @@ export class MarketplaceController {
             pricing: {
               ratePerNight: rt.basePricePerNight,
               totalAmount: rt.basePricePerNight,
-              currency: 'PKR',
+              currency: hotelCurrency,
             },
           };
         })
@@ -507,6 +533,11 @@ export class MarketplaceController {
         }
       }
 
+      const [hotel, policy] = await Promise.all([
+        HotelAccount.findById(property.hotelAccountId).select('currency').lean(),
+        Policy.findOne({ propertyId: property._id }).lean(),
+      ]);
+
       res.status(200).json({
         success: true,
         data: {
@@ -521,7 +552,8 @@ export class MarketplaceController {
             slug: property.slug,
             coverImage: property.coverImage,
             address: property.address,
-            policies: (property as any).policies || null,
+            currency: hotel?.currency || 'PKR',
+            policies: policy || null,
             averageRating: property.averageRating,
           },
           roomType: {
@@ -582,7 +614,9 @@ export class MarketplaceController {
       const baseAmount = parseFloat(bookingAmount) || 0;
       if (baseAmount > 0) {
         if (promo.minBookingAmount && baseAmount < promo.minBookingAmount) {
-          throw new AppError(`Booking total must be at least PKR ${promo.minBookingAmount} to apply this promo code`, 400, 'MIN_BOOKING_NOT_MET');
+          const hotel = await HotelAccount.findById(hotelAccountId).select('currency').lean();
+          const cur = hotel?.currency || 'PKR';
+          throw new AppError(`Booking total must be at least ${cur} ${promo.minBookingAmount} to apply this promo code`, 400, 'MIN_BOOKING_NOT_MET');
         }
 
         if (promo.discountType === 'PERCENTAGE') {
@@ -1006,25 +1040,46 @@ export class MarketplaceController {
   static async getHomeFeed(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const location = resolveVisitorLocation(req);
+      const selectedCountry = typeof req.query.country === 'string' ? req.query.country.trim() : '';
 
-      // 1. Get active HotelAccounts
-      const activeHotels = await HotelAccount.find({ status: 'ACTIVE' }).select('_id').lean();
+      // 1. Get active HotelAccounts with currencies
+      const activeHotels = await HotelAccount.find({ status: 'ACTIVE' })
+        .select('_id currency')
+        .lean();
       const activeHotelIds = activeHotels.map((h) => h._id);
+      const currencyMap = new Map<string, string>(
+        activeHotels.map((h) => [h._id.toString(), h.currency || 'PKR'])
+      );
 
-      // 2. Fetch Super Admin curated destinations matching visitor country or 'ALL'
+      // 2. Fetch Super Admin curated destinations matching selected/visitor country or 'ALL'
+      const destOrFilter: any[] = [
+        { targetCountries: location.countryCode },
+        { targetCountries: 'ALL' },
+        { countryCode: location.countryCode },
+      ];
+      if (selectedCountry) {
+        const escapedCountry = selectedCountry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        destOrFilter.unshift({ country: new RegExp(`^${escapedCountry}$`, 'i') });
+      }
+
       let destinations = await FeaturedDestination.find({
         isActive: true,
-        $or: [
-          { targetCountries: location.countryCode },
-          { targetCountries: 'ALL' },
-          { countryCode: location.countryCode },
-        ],
+        $or: destOrFilter,
       })
         .sort({ displayOrder: 1, isPopular: -1, createdAt: -1 })
         .lean();
 
-      // If fewer than 4 destinations match, backfill with remaining active destinations
-      if (destinations.length < 4) {
+      if (selectedCountry) {
+        const escapedCountry = selectedCountry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const countryRegex = new RegExp(`^${escapedCountry}$`, 'i');
+        const matchingDest = destinations.filter((d) => countryRegex.test(d.country));
+        if (matchingDest.length > 0) {
+          destinations = matchingDest;
+        }
+      }
+
+      // If fewer than 4 destinations match (when no explicit country filter), backfill
+      if (!selectedCountry && destinations.length < 4) {
         const existingIds = destinations.map((d) => d._id.toString());
         const extraDestinations = await FeaturedDestination.find({
           isActive: true,
@@ -1045,7 +1100,7 @@ export class MarketplaceController {
         .sort({ isFeaturedOnHome: -1, featuredPriority: 1, isGuestFavorite: -1, averageRating: -1 })
         .lean();
 
-      // Enrich properties with starting price and room count
+      // Enrich properties with starting price, currency, and room count
       const enrichedProperties = await Promise.all(
         allPublished.map(async (prop) => {
           const rooms = await RoomType.find({ propertyId: prop._id, isActive: true })
@@ -1055,20 +1110,11 @@ export class MarketplaceController {
 
           return {
             ...prop,
+            currency: currencyMap.get(prop.hotelAccountId?.toString() || '') || 'PKR',
             startingPrice: rooms.length > 0 ? rooms[0].basePricePerNight : 0,
             availableRoomTypesCount: rooms.length,
           };
         })
-      );
-
-      // Split into Featured properties vs All properties
-      const featuredProperties = enrichedProperties.filter((p) => (p as any).isFeaturedOnHome);
-
-      // Regional properties matching detected country
-      const regionalProperties = enrichedProperties.filter(
-        (p) =>
-          p.address.country.toLowerCase() === location.countryName.toLowerCase() ||
-          p.address.country.toUpperCase() === location.countryCode.toUpperCase()
       );
 
       // Unique countries with published stays for the country selector
@@ -1076,16 +1122,56 @@ export class MarketplaceController {
         new Set(enrichedProperties.map((p) => p.address.country).filter(Boolean))
       );
 
+      // Filter regional & main properties when a specific country is chosen
+      const targetCountryName = selectedCountry || location.countryName;
+      const regionalProperties = enrichedProperties.filter(
+        (p) =>
+          p.address.country.toLowerCase() === targetCountryName.toLowerCase() ||
+          (!selectedCountry && p.address.country.toUpperCase() === location.countryCode.toUpperCase())
+      );
+
+      const visibleProperties = selectedCountry ? regionalProperties : enrichedProperties;
+
+      // Split into Featured properties vs visible properties
+      const featuredProperties = visibleProperties.filter((p) => (p as any).isFeaturedOnHome);
+
       res.status(200).json({
         success: true,
         data: {
           detectedLocation: location,
+          activeCountryFilter: selectedCountry || null,
           destinations,
           featuredProperties,
           regionalProperties,
-          properties: enrichedProperties,
+          properties: visibleProperties,
           availableCountries,
         },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Public Newsletter Subscription
+   */
+  static async subscribeNewsletter(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const schema = z.object({
+        email: z.string().email('Please provide a valid email address'),
+      });
+      const { email } = schema.parse(req.body);
+      const cleanEmail = email.toLowerCase().trim();
+
+      await NewsletterSubscriber.findOneAndUpdate(
+        { email: cleanEmail },
+        { $set: { email: cleanEmail, source: 'MARKETPLACE_FOOTER' }, $setOnInsert: { subscribedAt: new Date() } },
+        { upsert: true, new: true }
+      );
+
+      res.status(201).json({
+        success: true,
+        message: 'Successfully subscribed to The Curated Circle',
       });
     } catch (error) {
       next(error);

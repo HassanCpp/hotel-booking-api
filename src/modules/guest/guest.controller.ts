@@ -8,6 +8,8 @@ import { User } from '../../models/User';
 import { Booking } from '../../models/Booking';
 import { Review } from '../../models/Review';
 import { Property } from '../../models/Property';
+import { RoomType } from '../../models/RoomType';
+import { HotelAccount } from '../../models/HotelAccount';
 import { Policy } from '../../models/Policy';
 import { PromoCode } from '../../models/PromoCode';
 import { AppError } from '../../middleware/errorHandler';
@@ -441,16 +443,33 @@ export class GuestController {
         .populate({
           path: 'savedProperties',
           match: { status: 'PUBLISHED' },
-          select: 'name slug coverImage starRating address averageRating reviewCount isGuestFavorite propertyType',
+          select: 'name slug coverImage gallery starRating address averageRating reviewCount isGuestFavorite propertyType hotelAccountId',
         })
         .lean();
 
       // Filter out null elements from unpublished/deleted properties
-      const activeSaved = (user?.savedProperties || []).filter(Boolean);
+      const activeSaved = (user?.savedProperties || []).filter(Boolean) as any[];
+
+      const enrichedSaved = await Promise.all(
+        activeSaved.map(async (prop) => {
+          const [lowestRoom, hotel] = await Promise.all([
+            RoomType.findOne({ propertyId: prop._id, isActive: true })
+              .sort({ basePricePerNight: 1 })
+              .select('basePricePerNight')
+              .lean(),
+            HotelAccount.findById(prop.hotelAccountId).select('currency').lean(),
+          ]);
+          return {
+            ...prop,
+            startingPrice: lowestRoom ? lowestRoom.basePricePerNight : 0,
+            currency: hotel?.currency || 'PKR',
+          };
+        })
+      );
 
       res.status(200).json({
         success: true,
-        data: { savedProperties: activeSaved },
+        data: { savedProperties: enrichedSaved },
       });
     } catch (error) {
       next(error);

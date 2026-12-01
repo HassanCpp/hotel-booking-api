@@ -3,6 +3,7 @@ import { RoomType } from '../models/RoomType';
 import { Availability } from '../models/Availability';
 import { RatePlan } from '../models/RatePlan';
 import { PromoCode } from '../models/PromoCode';
+import { HotelAccount } from '../models/HotelAccount';
 import { IBookingPricing } from '../models/Booking';
 
 export interface ResolveRateResult {
@@ -227,6 +228,11 @@ export async function calculateStayPricing(
     }
   }
 
+  const hotelAccount = await HotelAccount.findById(params.hotelAccountId)
+    .select('currency')
+    .lean();
+  const currency = hotelAccount?.currency || 'PKR';
+
   // Taxes (Default 16% GST)
   const taxRate = typeof params.taxRate === 'number' ? params.taxRate : 0.16;
   const taxableAmount = Math.max(0, roomTotal - discount + addOnsTotal);
@@ -244,7 +250,7 @@ export async function calculateStayPricing(
     discount,
     promoCode: appliedPromoCode,
     totalAmount,
-    currency: 'PKR',
+    currency,
     nightsBreakdown,
   };
 }

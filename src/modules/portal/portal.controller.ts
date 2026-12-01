@@ -256,13 +256,16 @@ export class PortalController {
         throw new AppError('No image file provided', 400, 'NO_FILE_PROVIDED');
       }
 
-      const relativeUrl = `/uploads/${req.file.filename}`;
+      const fileUrl = req.file.buffer
+        ? `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`
+        : `/uploads/${req.file.filename}`;
+
       res.status(200).json({
         success: true,
         message: 'Image uploaded successfully',
         data: {
-          url: relativeUrl,
-          filename: req.file.filename,
+          url: fileUrl,
+          filename: req.file.filename || req.file.originalname,
           size: req.file.size,
           mimetype: req.file.mimetype,
         },

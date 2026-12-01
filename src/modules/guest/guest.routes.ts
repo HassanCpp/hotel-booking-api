@@ -8,8 +8,8 @@ const router = Router();
 // Public guest registration
 router.post('/register', GuestController.register);
 
-// Authenticated guest endpoints
-router.use(requireAuth, requireRole('GUEST'));
+// Authenticated guest endpoints (also accessible by staff/admins booking stays)
+router.use(requireAuth, requireRole('GUEST', 'HOTEL_ADMIN', 'SUPER_ADMIN'));
 
 router.get('/bookings', GuestController.getMyBookings);
 router.get('/bookings/:id', GuestController.getBookingDetail);

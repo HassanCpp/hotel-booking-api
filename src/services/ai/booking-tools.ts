@@ -5,6 +5,8 @@ import { Property } from '../../models/Property';
 import { RoomType } from '../../models/RoomType';
 import { Booking } from '../../models/Booking';
 import { User } from '../../models/User';
+import { HotelAccount } from '../../models/HotelAccount';
+import { Policy } from '../../models/Policy';
 import { checkAvailability, reserveRooms, releaseRooms } from '../../utils/availability';
 import { calculateStayPricing, normalizeDate } from '../../utils/rateEngine';
 import { generateBookingReference } from '../../utils/bookingReference';
@@ -41,7 +43,18 @@ export async function resolveProperty(propertyIdentifier?: string) {
 export const discoverMarketplacePropertiesTool = tool(
   async ({ city, propertyType, amenity, maxPrice, query }) => {
     try {
-      const filter: Record<string, any> = { status: 'PUBLISHED' };
+      const activeHotels = await HotelAccount.find({ status: 'ACTIVE' })
+        .select('_id currency')
+        .lean();
+      const activeHotelIds = activeHotels.map((h) => h._id);
+      const currencyMap = new Map<string, string>(
+        activeHotels.map((h) => [h._id.toString(), h.currency || 'PKR'])
+      );
+
+      const filter: Record<string, any> = {
+        status: 'PUBLISHED',
+        hotelAccountId: { $in: activeHotelIds },
+      };
 
       if (city) {
         filter['address.city'] = new RegExp(city.trim(), 'i');
@@ -66,51 +79,62 @@ export const discoverMarketplacePropertiesTool = tool(
       }
 
       const properties = await Property.find(filter)
-        .select('name slug propertyType address coverImage amenities averageRating reviewCount')
-        .limit(8)
+        .select('name slug propertyType address coverImage amenities averageRating reviewCount hotelAccountId')
+        .sort({ isFeaturedOnHome: -1, averageRating: -1, createdAt: -1 })
+        .limit(maxPrice ? 25 : 8)
         .lean();
 
+      const enrichList = async (list: any[]) =>
+        Promise.all(
+          list.map(async (p) => {
+            const room = await RoomType.findOne({ propertyId: p._id, isActive: true })
+              .sort({ basePricePerNight: 1 })
+              .select('basePricePerNight name')
+              .lean();
+            const currency =
+              currencyMap.get(p.hotelAccountId?.toString() || '') || 'PKR';
+            return {
+              id: p._id.toString(),
+              name: p.name,
+              slug: p.slug,
+              propertyType: p.propertyType,
+              city: p.address.city,
+              country: p.address.country,
+              currency,
+              startingPrice: room ? room.basePricePerNight : null,
+              startingRoomName: room ? room.name : null,
+              rating: p.averageRating,
+              reviewCount: p.reviewCount,
+              keyAmenities: p.amenities?.slice(0, 6),
+            };
+          })
+        );
+
       if (!properties || properties.length === 0) {
-        // Fallback: return all published properties if specific filter had 0 results
-        const allProps = await Property.find({ status: 'PUBLISHED' })
-          .select('name slug propertyType address amenities')
+        // Fallback: return active published properties if specific filter had 0 results
+        const allProps = await Property.find({
+          status: 'PUBLISHED',
+          hotelAccountId: { $in: activeHotelIds },
+        })
+          .select('name slug propertyType address amenities averageRating reviewCount hotelAccountId')
+          .sort({ isFeaturedOnHome: -1, averageRating: -1 })
           .limit(5)
           .lean();
 
+        const enrichedFallback = await enrichList(allProps);
         return JSON.stringify({
           matchedCount: 0,
-          message: `No published properties matched your exact criteria. Here are our available platform properties:`,
-          availableProperties: allProps.map((p) => ({
-            id: p._id.toString(),
-            name: p.name,
-            slug: p.slug,
-            city: p.address.city,
-            country: p.address.country,
-            amenities: p.amenities?.slice(0, 5),
-          })),
+          message: `No published properties matched your exact criteria. Here are available platform properties:`,
+          availableProperties: enrichedFallback,
         });
       }
 
-      // Enrich with starting rates
-      const enriched = await Promise.all(
-        properties.map(async (p) => {
-          const room = await RoomType.findOne({ propertyId: p._id, isActive: true })
-            .select('basePricePerNight')
-            .lean();
-          return {
-            id: p._id.toString(),
-            name: p.name,
-            slug: p.slug,
-            propertyType: p.propertyType,
-            city: p.address.city,
-            country: p.address.country,
-            startingPrice: room ? room.basePricePerNight : null,
-            rating: p.averageRating,
-            reviewCount: p.reviewCount,
-            keyAmenities: p.amenities?.slice(0, 6),
-          };
-        })
-      );
+      let enriched = await enrichList(properties);
+      if (typeof maxPrice === 'number' && maxPrice > 0) {
+        enriched = enriched
+          .filter((p) => p.startingPrice !== null && p.startingPrice <= maxPrice)
+          .slice(0, 8);
+      }
 
       return JSON.stringify({
         totalResults: enriched.length,
@@ -185,11 +209,18 @@ export const checkRoomAvailabilityTool = tool(
       }
 
       const adultCount = Math.max(1, adults);
+      const hotel = await HotelAccount.findById(property.hotelAccountId)
+        .select('currency')
+        .lean();
+      const hotelCurrency = hotel?.currency || 'PKR';
+
       const roomTypes = await RoomType.find({
         propertyId: property._id,
         isActive: true,
         'maxOccupancy.adults': { $gte: adultCount },
-      }).lean();
+      })
+        .sort({ basePricePerNight: 1 })
+        .lean();
 
       if (!roomTypes || roomTypes.length === 0) {
         return JSON.stringify({
@@ -220,7 +251,7 @@ export const checkRoomAvailabilityTool = tool(
                 rooms,
               });
             } catch (pErr) {
-              pricingSummary = { totalAmount: rt.basePricePerNight, currency: 'USD' };
+              pricingSummary = { totalAmount: rt.basePricePerNight, currency: hotelCurrency };
             }
           }
 
@@ -235,7 +266,7 @@ export const checkRoomAvailabilityTool = tool(
             availableUnits: avail.minAvailableUnits,
             basePricePerNight: rt.basePricePerNight,
             totalStayPrice: pricingSummary ? pricingSummary.totalAmount : null,
-            currency: pricingSummary ? pricingSummary.currency : 'USD',
+            currency: pricingSummary ? pricingSummary.currency : hotelCurrency,
           };
         })
       );
@@ -296,27 +327,37 @@ export const calculateStayQuoteTool = tool(
         }).lean();
       }
       if (!roomType) {
-        // Default to first room type if user just asked for a quote
-        roomType = await RoomType.findOne({ propertyId: property._id, isActive: true }).lean();
+        // Default to cheapest active room type if user just asked for a quote
+        roomType = await RoomType.findOne({ propertyId: property._id, isActive: true })
+          .sort({ basePricePerNight: 1 })
+          .lean();
       }
 
       if (!roomType) {
         return JSON.stringify({ error: `Could not identify room type "${roomTypeId}" for ${property.name}.` });
       }
 
-      const pricing = await calculateStayPricing({
-        roomTypeId: roomType._id,
-        hotelAccountId: property.hotelAccountId,
-        checkIn,
-        checkOut,
-        rooms,
-        promoCode,
-        addOns: addOns && addOns.length > 0 ? addOns.map((a) => ({ name: a, price: 25 })) : [],
-      });
+      const [pricing, policy] = await Promise.all([
+        calculateStayPricing({
+          roomTypeId: roomType._id,
+          hotelAccountId: property.hotelAccountId,
+          checkIn,
+          checkOut,
+          rooms,
+          promoCode,
+          addOns: addOns && addOns.length > 0 ? addOns.map((a) => ({ name: a, price: 0 })) : [],
+        }),
+        Policy.findOne({ propertyId: property._id }).lean(),
+      ]);
 
       const dIn = normalizeDate(checkIn);
       const dOut = normalizeDate(checkOut);
       const nights = Math.max(1, Math.round((dOut.getTime() - dIn.getTime()) / (1000 * 60 * 60 * 24)));
+
+      const deadlineHours = policy?.cancellationDeadlineHours ?? 48;
+      const cancellationSummary =
+        policy?.cancellationPolicy ||
+        `Free cancellation up to ${deadlineHours} hours prior to check-in.`;
 
       return JSON.stringify({
         propertyName: property.name,
@@ -335,8 +376,7 @@ export const calculateStayQuoteTool = tool(
         promoCodeApplied: pricing.promoCode || null,
         totalAmount: pricing.totalAmount,
         currency: pricing.currency,
-        cancellationPolicySummary:
-          'Free cancellation up to 48 hours prior to check-in. Cancellations within 48 hours incur a 1-night room charge.',
+        cancellationPolicySummary: cancellationSummary,
       });
     } catch (err: any) {
       return JSON.stringify({ error: err.message || 'Error calculating stay quote.' });
@@ -392,7 +432,8 @@ export const executeReservationTool = tool(
         });
       }
       if (!roomType) {
-        roomType = await RoomType.findOne({ propertyId: property._id, isActive: true });
+        roomType = await RoomType.findOne({ propertyId: property._id, isActive: true })
+          .sort({ basePricePerNight: 1 });
       }
 
       if (!roomType) {
@@ -520,7 +561,7 @@ export const executeReservationTool = tool(
   {
     name: 'execute_reservation',
     description:
-      'Creates a direct confirmed hotel reservation, reserves inventory, generates a unique booking reference, and returns the digital stay voucher link.',
+      'Creates a PENDING hotel reservation request awaiting hotel approval, reserves inventory, generates a unique booking reference, and links it to the guest account in My Reservations.',
     schema: z.object({
       propertyIdOrName: z.string().describe('Property name (e.g. "Milli Dorms"), slug, or ID'),
       roomTypeId: z.string().describe('Selected room type name or ObjectId'),

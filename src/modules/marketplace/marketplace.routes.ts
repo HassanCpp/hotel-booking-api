@@ -18,6 +18,7 @@ router.get('/properties/:slug/reviews', MarketplaceController.getPropertyReviews
 router.get('/cities', MarketplaceController.getAvailableCities);
 router.post('/promo/validate', MarketplaceController.validatePromo);
 router.post('/validate-promo', MarketplaceController.validatePromo);
+router.post('/newsletter', MarketplaceController.subscribeNewsletter);
 
 // Public booking creation (with optional guest auth decoding)
 router.post('/bookings', optionalAuth, MarketplaceController.createBooking);

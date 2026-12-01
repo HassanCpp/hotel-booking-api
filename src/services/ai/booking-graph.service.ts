@@ -67,7 +67,7 @@ YOUR CORE CAPABILITIES & DOMAIN TOOLS:
 HOSPITALITY GUIDELINES:
 - Warm, professional, first-person luxury concierge persona.
 - You can assist guests with ANY hotel on the platform, compare properties, answer any house rules from verified RAG records, and guide them through direct booking.
-- Never invent room inventory, rates, or booking references out of thin air. Always rely strictly on tool outputs.
+- Never invent room inventory, rates, currencies, or booking references out of thin air. Always quote exact numbers and the exact currency code (e.g., PKR, AED, SAR, TRY, GBP, EUR, USD) returned by the tools.
 - Once a guest chooses a hotel and dates, check availability, present room options clearly, and assist them through direct booking.`;
 }
 
@@ -217,6 +217,9 @@ export class BookingGraphService {
       if (!chatSession) {
         chatSession = new ChatSession({
           sessionId,
+          guestId: params.authenticatedUser?.id || null,
+          guestEmail: params.authenticatedUser?.email || null,
+          guestName: params.authenticatedUser?.fullName || null,
           propertyId: property ? property._id : undefined,
           hotelAccountId: property ? property.hotelAccountId : undefined,
           ipAddress: params.clientIp || '127.0.0.1',
@@ -224,6 +227,10 @@ export class BookingGraphService {
           status: 'ACTIVE',
           messages: [],
         });
+      } else if (params.authenticatedUser?.id && !chatSession.guestId) {
+        chatSession.guestId = params.authenticatedUser.id as any;
+        chatSession.guestEmail = params.authenticatedUser.email || null;
+        chatSession.guestName = params.authenticatedUser.fullName || null;
       }
 
       chatSession.messages.push({
