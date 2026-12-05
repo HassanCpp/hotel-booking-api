@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
 import { Types } from 'mongoose';
@@ -11,6 +12,25 @@ import { checkAvailability, reserveRooms, releaseRooms } from '../../utils/avail
 import { calculateStayPricing, normalizeDate } from '../../utils/rateEngine';
 import { generateBookingReference } from '../../utils/bookingReference';
 import { RagPipelineService } from './rag-pipeline.service';
+
+export interface BookingAuthContext {
+  id?: string;
+  email?: string;
+  fullName?: string;
+}
+
+const bookingAuthStorage = new AsyncLocalStorage<BookingAuthContext | undefined>();
+
+export function runWithBookingAuthContext<T>(
+  authContext: BookingAuthContext | undefined,
+  fn: () => Promise<T>
+): Promise<T> {
+  return bookingAuthStorage.run(authContext, fn);
+}
+
+export function getBookingAuthContext(): BookingAuthContext | undefined {
+  return bookingAuthStorage.getStore();
+}
 
 /**
  * Resolves property by ObjectId, Slug, or Case-Insensitive Name
@@ -496,17 +516,23 @@ export const executeReservationTool = tool(
       const dOut = normalizeDate(checkOut);
       const nights = Math.max(1, Math.round((dOut.getTime() - dIn.getTime()) / (1000 * 60 * 60 * 24)));
 
-      // Link to registered guest user account if exists
-      let guestUserId: Types.ObjectId | undefined = undefined;
+      // Link directly to authenticated user account first, or fallback to registered email match
+      const authCtx = getBookingAuthContext();
+      let guestUserId: Types.ObjectId | undefined =
+        authCtx?.id && Types.ObjectId.isValid(authCtx.id)
+          ? new Types.ObjectId(authCtx.id)
+          : undefined;
       const cleanGuestEmail = guest.email.toLowerCase().trim();
-      const existingUser = await User.findOne({
-        $or: [
-          { email: cleanGuestEmail },
-          { email: { $regex: new RegExp(`^${cleanGuestEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
-        ],
-      });
-      if (existingUser) {
-        guestUserId = existingUser._id;
+      if (!guestUserId) {
+        const existingUser = await User.findOne({
+          $or: [
+            { email: cleanGuestEmail },
+            { email: { $regex: new RegExp(`^${cleanGuestEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+          ],
+        });
+        if (existingUser) {
+          guestUserId = existingUser._id;
+        }
       }
 
       const booking = await Booking.create({

@@ -1,5 +1,5 @@
 import { toJsonSchema } from '@langchain/core/utils/json_schema';
-import { bookingTools, resolveProperty } from './booking-tools';
+import { bookingTools, resolveProperty, runWithBookingAuthContext } from './booking-tools';
 import { buildBookingSystemPrompt } from './booking-graph.service';
 import { ChatSession } from '../../models/ChatSession';
 import { env } from '../../config/env';
@@ -211,7 +211,9 @@ export class VoiceRealtimeService {
       }
     }
 
-    const rawResult = await targetTool.invoke(parsedArgs);
+    const rawResult = await runWithBookingAuthContext(params.authenticatedUser, () =>
+      targetTool.invoke(parsedArgs)
+    );
     const outputStr = typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
 
     let bookingAction: {

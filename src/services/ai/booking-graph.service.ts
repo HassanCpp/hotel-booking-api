@@ -14,7 +14,7 @@ import {
   AIMessage,
   BaseMessage,
 } from '@langchain/core/messages';
-import { bookingTools, resolveProperty } from './booking-tools';
+import { bookingTools, resolveProperty, runWithBookingAuthContext } from './booking-tools';
 import { Property } from '../../models/Property';
 import { ChatSession } from '../../models/ChatSession';
 import { env } from '../../config/env';
@@ -181,15 +181,17 @@ export class BookingGraphService {
       },
     };
 
-    const finalState = await bookingAgentGraph.invoke(
-      {
-        messages: initialMessages,
-        propertyId: property ? property._id.toString() : undefined,
-        propertyName,
-        sessionId,
-        authUser: params.authenticatedUser,
-      },
-      config
+    const finalState = await runWithBookingAuthContext(params.authenticatedUser, () =>
+      bookingAgentGraph.invoke(
+        {
+          messages: initialMessages,
+          propertyId: property ? property._id.toString() : undefined,
+          propertyName,
+          sessionId,
+          authUser: params.authenticatedUser,
+        },
+        config
+      )
     );
 
     // Extract latest response and tool activity

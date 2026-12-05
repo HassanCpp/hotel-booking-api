@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { MarketplaceController } from './marketplace.controller';
 import { MarketplaceKnowledgeController } from './marketplace.knowledge.controller';
-import { optionalAuth } from '../../middleware/auth';
+import { optionalAuth, requireAuth } from '../../middleware/auth';
 
 const router = Router();
 
@@ -23,15 +23,15 @@ router.post('/newsletter', MarketplaceController.subscribeNewsletter);
 // Public booking creation (with optional guest auth decoding)
 router.post('/bookings', optionalAuth, MarketplaceController.createBooking);
 
-// Unified Platform-Wide Marketplace AI Concierge & Booking Agent
-router.post('/chat', optionalAuth, MarketplaceKnowledgeController.bookWithAgent);
-router.post('/agent/book', optionalAuth, MarketplaceKnowledgeController.bookWithAgent);
-router.post('/properties/:propertyId/book-agent', optionalAuth, MarketplaceKnowledgeController.bookWithAgent);
+// Unified Platform-Wide Marketplace AI Concierge & Booking Agent (Requires Auth so reservations link to guest account)
+router.post('/chat', requireAuth, MarketplaceKnowledgeController.bookWithAgent);
+router.post('/agent/book', requireAuth, MarketplaceKnowledgeController.bookWithAgent);
+router.post('/properties/:propertyId/book-agent', requireAuth, MarketplaceKnowledgeController.bookWithAgent);
 router.post('/properties/:propertyId/ask', optionalAuth, MarketplaceKnowledgeController.askPropertyConcierge);
 
-// Phase 10: OpenAI Realtime WebRTC Voice AI Concierge
-router.post('/voice/session', optionalAuth, MarketplaceKnowledgeController.createVoiceSession);
-router.post('/voice/tool', optionalAuth, MarketplaceKnowledgeController.executeVoiceTool);
-router.post('/voice/log', optionalAuth, MarketplaceKnowledgeController.logVoiceTurn);
+// Phase 10: OpenAI Realtime WebRTC Voice AI Concierge (Requires Auth)
+router.post('/voice/session', requireAuth, MarketplaceKnowledgeController.createVoiceSession);
+router.post('/voice/tool', requireAuth, MarketplaceKnowledgeController.executeVoiceTool);
+router.post('/voice/log', requireAuth, MarketplaceKnowledgeController.logVoiceTurn);
 
 export const marketplaceRoutes = router;
