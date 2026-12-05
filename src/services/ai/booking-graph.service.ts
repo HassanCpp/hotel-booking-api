@@ -38,10 +38,11 @@ const checkpointer = new MemorySaver();
 /**
  * Constructs a prompt grounding the booking concierge across all marketplace properties
  */
-function buildBookingSystemPrompt(
+export function buildBookingSystemPrompt(
   propertyName?: string,
   propertyId?: string,
-  authUser?: { id?: string; email?: string; fullName?: string }
+  authUser?: { id?: string; email?: string; fullName?: string },
+  forVoice = false
 ): string {
   const todayStr = new Date().toISOString().split('T')[0];
   const activeFocus = propertyName && propertyName !== 'All Marketplace Stays'
@@ -52,8 +53,16 @@ function buildBookingSystemPrompt(
     ? `\nCURRENT AUTHENTICATED GUEST: ${authUser.fullName || 'Guest'} (${authUser.email}). If they ask to book and do not provide different details, you may default to their name and email for "execute_reservation". All new bookings are submitted with status PENDING for hotel approval.`
     : `\nNEW RESERVATION WORKFLOW: All bookings are created with status PENDING awaiting hotel administration approval. You must obtain guest Full Name, Email, and Phone before executing reservation.`;
 
+  const voiceInstructions = forVoice
+    ? `\nVOICE CONVERSATION GUIDELINES:
+- Keep spoken replies concise, warm, natural, and conversational (2–4 sentences unless listing room options or a quote).
+- Never speak raw Markdown characters (no asterisks, hashes, bullet dashes, or URLs). Speak currency names and numbers naturally (e.g., "28,000 PKR per night").
+- Always pause and confirm the guest's exact spelling/format of their email address and phone number before calling "execute_reservation".
+- Once a reservation is created, clearly read back the booking reference code and let them know it is PENDING hotel approval and visible in My Reservations.`
+    : '';
+
   return `${activeFocus}
-Today's Date: ${todayStr}.${guestIdentity}
+Today's Date: ${todayStr}.${guestIdentity}${voiceInstructions}
 
 YOUR CORE CAPABILITIES & DOMAIN TOOLS:
 1. "discover_marketplace_properties": Discover and filter hotels by city (e.g. Lahore, Tokyo, Dubai), amenities (pool, wifi, pets), price, or keyword. Always call this when a guest asks what hotels are available, wants recommendations, or asks to compare properties.

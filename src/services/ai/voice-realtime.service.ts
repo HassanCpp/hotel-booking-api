@@ -1,0 +1,302 @@
+import { toJsonSchema } from '@langchain/core/utils/json_schema';
+import { bookingTools, resolveProperty } from './booking-tools';
+import { buildBookingSystemPrompt } from './booking-graph.service';
+import { ChatSession } from '../../models/ChatSession';
+import { env } from '../../config/env';
+
+export interface RealtimeToolDefinition {
+  type: 'function';
+  name: string;
+  description: string;
+  parameters: Record<string, any>;
+}
+
+/**
+ * Strip JSON schema keywords not needed in OpenAI Realtime function schemas
+ */
+function sanitizeJsonSchema(schemaObj: any): Record<string, any> {
+  if (!schemaObj || typeof schemaObj !== 'object') {
+    return { type: 'object', properties: {} };
+  }
+  const cloned: Record<string, any> = {};
+  for (const [k, v] of Object.entries(schemaObj)) {
+    if (k === '$schema' || k === 'additionalProperties') continue;
+    if (k === 'properties' && v && typeof v === 'object') {
+      const props: Record<string, any> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, any>)) {
+        props[pk] = sanitizeJsonSchema(pv);
+      }
+      cloned.properties = props;
+    } else if (k === 'items' && v && typeof v === 'object') {
+      cloned.items = sanitizeJsonSchema(v);
+    } else {
+      cloned[k] = v;
+    }
+  }
+  return cloned;
+}
+
+/**
+ * Build OpenAI Realtime API tool definitions directly from our 7 LangChain booking tools
+ */
+export function getRealtimeToolDefinitions(): RealtimeToolDefinition[] {
+  return bookingTools.map((t: any) => {
+    const rawJsonSchema = toJsonSchema(t.schema);
+    return {
+      type: 'function',
+      name: t.name,
+      description: t.description || '',
+      parameters: sanitizeJsonSchema(rawJsonSchema),
+    };
+  });
+}
+
+export interface CreateVoiceSessionParams {
+  propertyId?: string;
+  sessionId?: string;
+  authenticatedUser?: { id?: string; email?: string; fullName?: string };
+  clientIp?: string;
+  userAgent?: string;
+}
+
+export class VoiceRealtimeService {
+  /**
+   * Mints a short-lived OpenAI Realtime ephemeral client secret for WebRTC
+   * and registers/updates the Voice ChatSession for Super Admin surveillance.
+   */
+  static async createSession(params: CreateVoiceSessionParams) {
+    if (!env.OPENAI_API_KEY) {
+      throw new Error('OPENAI_API_KEY is not configured on the backend.');
+    }
+
+    let property: any = null;
+    if (params.propertyId) {
+      property = await resolveProperty(params.propertyId);
+    }
+
+    const propertyName = property ? property.name : 'All Marketplace Stays';
+    const propertyIdStr = property ? property._id.toString() : '';
+    const sessionId =
+      (params.sessionId && params.sessionId.trim()) ||
+      `voice_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+
+    const model = env.OPENAI_REALTIME_MODEL || 'gpt-realtime-2.1-mini';
+    const voice = env.OPENAI_REALTIME_VOICE || 'marin';
+    const instructions = buildBookingSystemPrompt(
+      propertyName,
+      propertyIdStr,
+      params.authenticatedUser,
+      true
+    );
+    const tools = getRealtimeToolDefinitions();
+
+    const response = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        expires_after: {
+          anchor: 'created_at',
+          seconds: 600,
+        },
+        session: {
+          type: 'realtime',
+          model,
+          instructions,
+          tools,
+          tool_choice: 'auto',
+          audio: {
+            input: {
+              transcription: {
+                model: 'gpt-4o-mini-transcribe',
+              },
+              turn_detection: {
+                type: 'server_vad',
+                threshold: 0.55,
+                silence_duration_ms: 650,
+              },
+            },
+            output: {
+              voice,
+            },
+          },
+        },
+      }),
+    });
+
+    const data: any = await response.json();
+    if (!response.ok || !data?.value) {
+      const msg = data?.error?.message || JSON.stringify(data) || 'Failed to create OpenAI Realtime client secret';
+      throw new Error(msg);
+    }
+
+    // Persist/update surveillance ChatSession record
+    try {
+      let chatSession = await ChatSession.findOne({ sessionId });
+      if (!chatSession) {
+        chatSession = new ChatSession({
+          sessionId,
+          channel: 'VOICE',
+          guestId: params.authenticatedUser?.id || null,
+          guestEmail: params.authenticatedUser?.email || null,
+          guestName: params.authenticatedUser?.fullName || null,
+          propertyId: property ? property._id : undefined,
+          hotelAccountId: property ? property.hotelAccountId : undefined,
+          ipAddress: params.clientIp || '127.0.0.1',
+          userAgent: params.userAgent || 'WebRTC Voice Client',
+          status: 'ACTIVE',
+          messages: [],
+        });
+      } else {
+        chatSession.channel = 'VOICE';
+        if (params.authenticatedUser?.id && !chatSession.guestId) {
+          chatSession.guestId = params.authenticatedUser.id as any;
+          chatSession.guestEmail = params.authenticatedUser.email || null;
+          chatSession.guestName = params.authenticatedUser.fullName || null;
+        }
+        chatSession.lastActivityAt = new Date();
+      }
+      await chatSession.save();
+    } catch (err) {
+      console.error('[VoiceRealtimeService] Failed to persist surveillance session:', err);
+    }
+
+    return {
+      ephemeralKey: data.value as string,
+      expiresAt: data.expires_at,
+      sessionId,
+      model,
+      voice,
+      propertyId: propertyIdStr || undefined,
+      propertyName,
+    };
+  }
+
+  /**
+   * Securely executes one of the approved LangChain booking tools requested by the Voice AI model.
+   */
+  static async executeTool(params: {
+    toolName: string;
+    argumentsJson: string | Record<string, any>;
+    sessionId?: string;
+    authenticatedUser?: { id?: string; email?: string; fullName?: string };
+  }) {
+    const startTime = Date.now();
+    const targetTool: any = bookingTools.find((t) => t.name === params.toolName);
+    if (!targetTool) {
+      throw new Error(`Unauthorized or unknown voice tool: "${params.toolName}"`);
+    }
+
+    let parsedArgs: Record<string, any> = {};
+    if (typeof params.argumentsJson === 'string') {
+      try {
+        parsedArgs = params.argumentsJson.trim() ? JSON.parse(params.argumentsJson) : {};
+      } catch {
+        throw new Error(`Invalid JSON arguments for tool "${params.toolName}"`);
+      }
+    } else if (params.argumentsJson && typeof params.argumentsJson === 'object') {
+      parsedArgs = { ...params.argumentsJson };
+    }
+
+    // Default missing reservation guest identity to logged-in user if available
+    if (params.toolName === 'execute_reservation' && params.authenticatedUser) {
+      parsedArgs.guest = parsedArgs.guest || {};
+      if (!parsedArgs.guest.email && params.authenticatedUser.email) {
+        parsedArgs.guest.email = params.authenticatedUser.email;
+      }
+      if (!parsedArgs.guest.fullName && params.authenticatedUser.fullName) {
+        parsedArgs.guest.fullName = params.authenticatedUser.fullName;
+      }
+    }
+
+    const rawResult = await targetTool.invoke(parsedArgs);
+    const outputStr = typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
+
+    let bookingAction: {
+      type: 'ROOMS_AVAILABLE' | 'QUOTE_GENERATED' | 'BOOKING_CONFIRMED' | 'BOOKING_CANCELLED' | 'GENERAL';
+      data?: any;
+    } = { type: 'GENERAL' };
+
+    try {
+      const parsedOut = JSON.parse(outputStr);
+      if (params.toolName === 'execute_reservation' && parsedOut?.success) {
+        bookingAction = { type: 'BOOKING_CONFIRMED', data: parsedOut };
+      } else if (params.toolName === 'cancel_reservation' && parsedOut?.success) {
+        bookingAction = { type: 'BOOKING_CANCELLED', data: parsedOut };
+      } else if (params.toolName === 'calculate_stay_quote' && !parsedOut?.error) {
+        bookingAction = { type: 'QUOTE_GENERATED', data: parsedOut };
+      } else if (params.toolName === 'check_room_availability' && !parsedOut?.error) {
+        bookingAction = { type: 'ROOMS_AVAILABLE', data: parsedOut };
+      }
+    } catch {
+      // non-JSON output fallback
+    }
+
+    return {
+      toolName: params.toolName,
+      output: outputStr,
+      bookingAction,
+      latencyMs: Date.now() - startTime,
+    };
+  }
+
+  /**
+   * Logs completed voice transcript turns to MongoDB ChatSession for Super Admin surveillance.
+   */
+  static async logTurn(params: {
+    sessionId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    propertyId?: string;
+    authenticatedUser?: { id?: string; email?: string; fullName?: string };
+    clientIp?: string;
+    userAgent?: string;
+  }) {
+    const cleanContent = params.content?.trim();
+    if (!cleanContent) return;
+
+    let property: any = null;
+    if (params.propertyId) {
+      property = await resolveProperty(params.propertyId);
+    }
+
+    let chatSession = await ChatSession.findOne({ sessionId: params.sessionId });
+    if (!chatSession) {
+      chatSession = new ChatSession({
+        sessionId: params.sessionId,
+        channel: 'VOICE',
+        guestId: params.authenticatedUser?.id || null,
+        guestEmail: params.authenticatedUser?.email || null,
+        guestName: params.authenticatedUser?.fullName || null,
+        propertyId: property ? property._id : undefined,
+        hotelAccountId: property ? property.hotelAccountId : undefined,
+        ipAddress: params.clientIp || '127.0.0.1',
+        userAgent: params.userAgent || 'WebRTC Voice Client',
+        status: 'ACTIVE',
+        messages: [],
+      });
+    } else {
+      chatSession.channel = 'VOICE';
+      if (params.authenticatedUser?.id && !chatSession.guestId) {
+        chatSession.guestId = params.authenticatedUser.id as any;
+        chatSession.guestEmail = params.authenticatedUser.email || null;
+        chatSession.guestName = params.authenticatedUser.fullName || null;
+      }
+    }
+
+    chatSession.messages.push({
+      role: params.role,
+      content: cleanContent,
+      route: 'VOICE_CONCIERGE',
+      confidence: 'HIGH',
+      citations: [],
+      timestamp: new Date(),
+    });
+    chatSession.messageCount = chatSession.messages.length;
+    chatSession.lastActivityAt = new Date();
+
+    await chatSession.save();
+  }
+}

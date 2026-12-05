@@ -196,4 +196,132 @@ export class MarketplaceKnowledgeController {
       next(error);
     }
   }
+
+  /**
+   * Extract shared client IP, user-agent, and optional guest auth user context
+   */
+  private static extractClientContext(req: Request) {
+    const authReq = req as AuthRequest;
+    const authenticatedUser = authReq.user
+      ? {
+          id: authReq.user.id,
+          email: authReq.user.email,
+          fullName: authReq.user.fullName,
+        }
+      : undefined;
+
+    const clientIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      req.ip ||
+      req.socket.remoteAddress ||
+      '127.0.0.1';
+    const userAgent = req.headers['user-agent'] || 'Web Client';
+
+    return { authenticatedUser, clientIp, userAgent };
+  }
+
+  /**
+   * Phase 10 Voice AI Concierge: Mint ephemeral WebRTC session client secret
+   */
+  public static async createVoiceSession(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const propertyId = req.params.propertyId || req.body?.propertyId;
+      const { sessionId } = req.body || {};
+      const { authenticatedUser, clientIp, userAgent } =
+        MarketplaceKnowledgeController.extractClientContext(req);
+
+      const { VoiceRealtimeService } = await import('../../services/ai/voice-realtime.service');
+      const data = await VoiceRealtimeService.createSession({
+        propertyId: typeof propertyId === 'string' ? propertyId : undefined,
+        sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+        authenticatedUser,
+        clientIp,
+        userAgent,
+      });
+
+      res.status(200).json({
+        success: true,
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Phase 10 Voice AI Concierge: Server-side tool execution proxy for WebRTC model function calls
+   */
+  public static async executeVoiceTool(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const { toolName, arguments: toolArgs, sessionId } = req.body || {};
+      if (!toolName || typeof toolName !== 'string') {
+        throw new AppError('toolName is required', 400, 'TOOL_NAME_REQUIRED');
+      }
+
+      const { authenticatedUser } =
+        MarketplaceKnowledgeController.extractClientContext(req);
+
+      const { VoiceRealtimeService } = await import('../../services/ai/voice-realtime.service');
+      const result = await VoiceRealtimeService.executeTool({
+        toolName: toolName.trim(),
+        argumentsJson: toolArgs ?? {},
+        sessionId,
+        authenticatedUser,
+      });
+
+      res.status(200).json({
+        success: true,
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Phase 10 Voice AI Concierge: Persist voice transcript turns for Super Admin surveillance
+   */
+  public static async logVoiceTurn(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const { sessionId, role, content, propertyId } = req.body || {};
+      if (!sessionId || !role || !content) {
+        throw new AppError('sessionId, role, and content are required', 400, 'INVALID_INPUT');
+      }
+      if (role !== 'user' && role !== 'assistant') {
+        throw new AppError('role must be user or assistant', 400, 'INVALID_ROLE');
+      }
+
+      const { authenticatedUser, clientIp, userAgent } =
+        MarketplaceKnowledgeController.extractClientContext(req);
+
+      const { VoiceRealtimeService } = await import('../../services/ai/voice-realtime.service');
+      await VoiceRealtimeService.logTurn({
+        sessionId: String(sessionId),
+        role,
+        content: String(content),
+        propertyId: typeof propertyId === 'string' ? propertyId : undefined,
+        authenticatedUser,
+        clientIp,
+        userAgent,
+      });
+
+      res.status(200).json({
+        success: true,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
 }

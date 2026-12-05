@@ -14,6 +14,8 @@ const envSchema = z.object({
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
   GOOGLE_CLIENT_ID: z.string().optional().default(''),
   OPENAI_API_KEY: z.string().optional().default(''),
+  OPENAI_REALTIME_MODEL: z.string().optional().default('gpt-realtime-2.1-mini'),
+  OPENAI_REALTIME_VOICE: z.string().optional().default('marin'),
   PINECONE_API_KEY: z.string().optional().default(''),
   PINECONE_INDEX_NAME: z.string().optional().default('hotel-knowledge'),
   PINECONE_DIMENSION: z.coerce.number().default(1024),

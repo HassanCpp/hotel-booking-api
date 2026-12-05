@@ -29,4 +29,9 @@ router.post('/agent/book', optionalAuth, MarketplaceKnowledgeController.bookWith
 router.post('/properties/:propertyId/book-agent', optionalAuth, MarketplaceKnowledgeController.bookWithAgent);
 router.post('/properties/:propertyId/ask', optionalAuth, MarketplaceKnowledgeController.askPropertyConcierge);
 
+// Phase 10: OpenAI Realtime WebRTC Voice AI Concierge
+router.post('/voice/session', optionalAuth, MarketplaceKnowledgeController.createVoiceSession);
+router.post('/voice/tool', optionalAuth, MarketplaceKnowledgeController.executeVoiceTool);
+router.post('/voice/log', optionalAuth, MarketplaceKnowledgeController.logVoiceTurn);
+
 export const marketplaceRoutes = router;

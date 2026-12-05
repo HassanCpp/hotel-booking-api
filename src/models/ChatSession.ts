@@ -17,6 +17,7 @@ export interface IChatSessionMessage {
 
 export interface IChatSession extends Document {
   sessionId: string;
+  channel?: 'TEXT' | 'VOICE';
   guestId?: Types.ObjectId | null;
   guestEmail?: string | null;
   guestName?: string | null;
@@ -59,6 +60,12 @@ const ChatSessionSchema = new Schema<IChatSession>(
       type: String,
       required: true,
       unique: true,
+      index: true,
+    },
+    channel: {
+      type: String,
+      enum: ['TEXT', 'VOICE'],
+      default: 'TEXT',
       index: true,
     },
     guestId: {
