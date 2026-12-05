@@ -31,6 +31,7 @@ router.post('/properties/:propertyId/ask', optionalAuth, MarketplaceKnowledgeCon
 
 // Phase 10: OpenAI Realtime WebRTC Voice AI Concierge (Requires Auth)
 router.post('/voice/session', requireAuth, MarketplaceKnowledgeController.createVoiceSession);
+router.post('/voice/gate', requireAuth, MarketplaceKnowledgeController.gateVoiceTurn);
 router.post('/voice/tool', requireAuth, MarketplaceKnowledgeController.executeVoiceTool);
 router.post('/voice/log', requireAuth, MarketplaceKnowledgeController.logVoiceTurn);
 

@@ -324,4 +324,35 @@ export class MarketplaceKnowledgeController {
       next(error);
     }
   }
+
+  /**
+   * Phase 10 Voice AI Concierge: Domain guardrail gate for completed voice transcripts
+   */
+  public static async gateVoiceTurn(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const { transcript, history, propertyId, sessionId } = req.body || {};
+      if (!transcript || typeof transcript !== 'string') {
+        throw new AppError('transcript is required', 400, 'TRANSCRIPT_REQUIRED');
+      }
+
+      const { VoiceRealtimeService } = await import('../../services/ai/voice-realtime.service');
+      const verdict = await VoiceRealtimeService.evaluateTurnGate({
+        transcript,
+        history: Array.isArray(history) ? history : [],
+        propertyId: typeof propertyId === 'string' ? propertyId : undefined,
+        sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+      });
+
+      res.status(200).json({
+        success: true,
+        data: verdict,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
 }

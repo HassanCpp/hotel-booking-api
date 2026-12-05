@@ -1,4 +1,4 @@
-import { PreflightService, ChatMessage } from './preflight.service';
+import { PreflightService, ChatMessage, DEFAULT_OUT_OF_SCOPE_MESSAGE } from './preflight.service';
 import { HybridRetriever } from './hybrid-retriever.service';
 import { EvidenceGateService } from './evidence-gate.service';
 import { RagGeneratorService, RagResponse } from './rag-generator.service';
@@ -31,8 +31,12 @@ export class RagPipelineService {
 
     // Fast-path for small talk and out-of-scope queries
     if (preflight.route === 'SMALL_TALK' || preflight.route === 'OUT_OF_SCOPE') {
+      const fallbackAnswer =
+        preflight.route === 'OUT_OF_SCOPE'
+          ? DEFAULT_OUT_OF_SCOPE_MESSAGE
+          : 'Hello! How may I assist you with your stay today?';
       return {
-        answer: preflight.directAnswer || 'Hello! How may I assist you with your stay today?',
+        answer: preflight.directAnswer || fallbackAnswer,
         citations: [],
         confidence: 'HIGH',
         route: preflight.route,

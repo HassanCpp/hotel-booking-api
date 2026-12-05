@@ -1,6 +1,7 @@
 import { toJsonSchema } from '@langchain/core/utils/json_schema';
 import { bookingTools, resolveProperty, runWithBookingAuthContext } from './booking-tools';
 import { buildBookingSystemPrompt } from './booking-graph.service';
+import { PreflightService, DEFAULT_OUT_OF_SCOPE_MESSAGE, ChatMessage } from './preflight.service';
 import { ChatSession } from '../../models/ChatSession';
 import { env } from '../../config/env';
 
@@ -109,13 +110,17 @@ export class VoiceRealtimeService {
           tool_choice: 'auto',
           audio: {
             input: {
+              noise_reduction: {
+                type: 'far_field',
+              },
               transcription: {
                 model: 'gpt-4o-mini-transcribe',
               },
               turn_detection: {
-                type: 'server_vad',
-                threshold: 0.55,
-                silence_duration_ms: 650,
+                type: 'semantic_vad',
+                eagerness: 'low',
+                create_response: false,
+                interrupt_response: false,
               },
             },
             output: {
@@ -288,17 +293,87 @@ export class VoiceRealtimeService {
       }
     }
 
-    chatSession.messages.push({
-      role: params.role,
-      content: cleanContent,
-      route: 'VOICE_CONCIERGE',
-      confidence: 'HIGH',
-      citations: [],
-      timestamp: new Date(),
-    });
+    const lastMsg = chatSession.messages[chatSession.messages.length - 1];
+    const now = new Date();
+    const isConsecutiveUserFragment =
+      params.role === 'user' &&
+      lastMsg &&
+      lastMsg.role === 'user' &&
+      lastMsg.route === 'VOICE_CONCIERGE' &&
+      lastMsg.timestamp &&
+      now.getTime() - new Date(lastMsg.timestamp).getTime() <= 20000;
+
+    if (isConsecutiveUserFragment) {
+      lastMsg.content = `${lastMsg.content} ${cleanContent}`.trim();
+      lastMsg.timestamp = now;
+    } else {
+      chatSession.messages.push({
+        role: params.role,
+        content: cleanContent,
+        route: 'VOICE_CONCIERGE',
+        confidence: 'HIGH',
+        citations: [],
+        timestamp: now,
+      });
+    }
     chatSession.messageCount = chatSession.messages.length;
-    chatSession.lastActivityAt = new Date();
+    chatSession.lastActivityAt = now;
 
     await chatSession.save();
+  }
+
+  /**
+   * Code-level domain guardrail for WebRTC voice transcripts before triggering Realtime response.create.
+   */
+  static async evaluateTurnGate(params: {
+    transcript: string;
+    history?: ChatMessage[];
+    propertyId?: string;
+    sessionId?: string;
+  }): Promise<{
+    allowed: boolean;
+    route: string;
+    refusalText?: string;
+  }> {
+    const clean = (params.transcript || '').trim();
+    if (!clean) {
+      return { allowed: false, route: 'OUT_OF_SCOPE', refusalText: DEFAULT_OUT_OF_SCOPE_MESSAGE };
+    }
+
+    let propertyName = 'All Marketplace Stays';
+    if (params.propertyId) {
+      const prop = await resolveProperty(params.propertyId);
+      if (prop?.name) propertyName = prop.name;
+    }
+
+    const preflight = await PreflightService.analyze(
+      clean,
+      Array.isArray(params.history) ? params.history : [],
+      propertyName
+    );
+
+    if (preflight.route === 'OUT_OF_SCOPE') {
+      const refusalText = preflight.directAnswer || DEFAULT_OUT_OF_SCOPE_MESSAGE;
+      if (params.sessionId) {
+        try {
+          await ChatSession.findOneAndUpdate(
+            { sessionId: params.sessionId },
+            { status: 'FLAGGED', flagReason: 'OUT_OF_SCOPE_INQUIRY' }
+          );
+        } catch {
+          // ignore surveillance flag failure
+        }
+      }
+      return {
+        allowed: false,
+        route: 'OUT_OF_SCOPE',
+        refusalText,
+      };
+    }
+
+    return {
+      allowed: true,
+      route: preflight.route,
+    };
   }
 }

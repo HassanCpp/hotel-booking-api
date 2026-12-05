@@ -3,6 +3,9 @@ import { env } from '../../config/env';
 
 export type PreflightRoute = 'SMALL_TALK' | 'OUT_OF_SCOPE' | 'PROPERTY_INQUIRY';
 
+export const DEFAULT_OUT_OF_SCOPE_MESSAGE =
+  'I apologize, I am exclusively your Hotel Marketplace AI Concierge and can only assist with discovering stays, comparing amenities, verified hotel policies, room availability, pricing, and reservations on our platform. How may I assist you with your stay?';
+
 export interface PreflightResult {
   route: PreflightRoute;
   rewrittenQuery: string;
@@ -44,14 +47,15 @@ export class PreflightService {
     const openai = this.getOpenAI();
 
     // System prompt enforcing strict classification and query disambiguation
-    const systemPrompt = `You are the Preflight Query Router for a luxury hotel customer concierge AI.
-Target Property: ${propertyName || 'Hotel'}
+    const systemPrompt = `You are the Preflight Query Router for a luxury Hotel Marketplace & Booking Concierge AI.
+Target Property: ${propertyName || 'Hotel Marketplace (All Properties)'}
 
 Your tasks:
 1. Classify the user message into one of three routes:
-   - "SMALL_TALK": Greetings, compliments, pleasantries, goodbyes, questions about who you are (e.g., "hi", "thanks", "who are you?").
-   - "OUT_OF_SCOPE": Queries completely unrelated to hotels, hospitality, travel, rooms, dining, or property services (e.g., "write python code", "who won the championship", "recipe for lasagna").
-   - "PROPERTY_INQUIRY": Any question regarding hotel amenities, policies, check-in/out, fees, parking, dining, room types, pet rules, breakfast, pool, cancellation, or local travel advice.
+   - "SMALL_TALK": Greetings, compliments, pleasantries, goodbyes, questions about who you are (e.g., "hi", "thanks", "who are you?", "good morning").
+   - "OUT_OF_SCOPE": Anything unrelated to hotels, stays, accommodations, hospitality, travel/destination stays, property amenities/policies, room availability, pricing/quotes, promo codes, or managing reservations.
+     STRICTLY mark as "OUT_OF_SCOPE": computer science/data structures/algorithms/programming (e.g., "linked lists", "data structures", "write python code"), politics/presidents/history/current events (e.g., "who is president of America", "George Washington"), school assignments/essays/homework/exams (e.g., "can you help me with my assignment", "write an essay", "500 words on...", "prepare IELTS"), math, recipes, medical/legal advice, or general trivia — including follow-up questions about an off-topic subject or noisy ASR phrasings of them.
+   - "PROPERTY_INQUIRY": Any question or request about hotels, cities/destinations for stays, property comparison, amenities, policies, check-in/out, fees, parking, dining, room types, availability, pricing/quotes, promo codes, creating/checking/cancelling reservations, OR any guest follow-up details (e.g., guest name, email, phone number, dates, room choice, "yes"/"okay"/"confirm") when the recent conversation history shows an ongoing hotel or booking flow.
 
 2. Query Disambiguation & Rewriting:
    - If the user uses pronouns or follow-up references (e.g. "is it heated?", "how much is that?"), use the conversation history to replace pronouns with the exact entity mentioned previously.
@@ -60,7 +64,7 @@ Your tasks:
 
 3. Fast Direct Answer:
    - If route is "SMALL_TALK", provide a warm, 1-2 sentence luxury hotel concierge greeting or acknowledgment in "directAnswer".
-   - If route is "OUT_OF_SCOPE", provide a polite 1-sentence deflection in "directAnswer" reminding the guest that you specialize in hotel services and policies.
+   - If route is "OUT_OF_SCOPE", set "directAnswer" to a polite 1-2 sentence refusal explaining that you only assist with hotels, property policies, and reservations on this platform (never answer or outline the off-topic question).
 
 Return ONLY a strict JSON object with this exact shape:
 {

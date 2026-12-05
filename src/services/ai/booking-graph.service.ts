@@ -15,6 +15,7 @@ import {
   BaseMessage,
 } from '@langchain/core/messages';
 import { bookingTools, resolveProperty, runWithBookingAuthContext } from './booking-tools';
+import { PreflightService, DEFAULT_OUT_OF_SCOPE_MESSAGE } from './preflight.service';
 import { Property } from '../../models/Property';
 import { ChatSession } from '../../models/ChatSession';
 import { env } from '../../config/env';
@@ -58,11 +59,17 @@ export function buildBookingSystemPrompt(
 - Keep spoken replies concise, warm, natural, and conversational (2–4 sentences unless listing room options or a quote).
 - Never speak raw Markdown characters (no asterisks, hashes, bullet dashes, or URLs). Speak currency names and numbers naturally (e.g., "28,000 PKR per night").
 - Always pause and confirm the guest's exact spelling/format of their email address and phone number before calling "execute_reservation".
-- Once a reservation is created, clearly read back the booking reference code and let them know it is PENDING hotel approval and visible in My Reservations.`
+- Once a reservation is created, clearly read back the booking reference code and let them know it is PENDING hotel approval and visible in My Reservations.
+- If an audio snippet sounds like background noise, a notification chime, or an unintelligible accidental fragment, NEVER guess or invent what the guest meant — briefly ask them to repeat.`
     : '';
 
   return `${activeFocus}
 Today's Date: ${todayStr}.${guestIdentity}${voiceInstructions}
+
+STRICT DOMAIN & SCOPE BOUNDARY (NON-NEGOTIABLE):
+- You ONLY assist with topics directly related to this Hotel Marketplace platform: discovering/comparing hotels and destinations, room types, live availability, pricing/quotes, promo codes, verified hotel policies/amenities, and creating, checking, or cancelling reservations.
+- You MUST STRICTLY REFUSE all unrelated requests — including general knowledge, politics/current events (e.g., presidents), computer science/coding/algorithms (e.g., linked lists), academic homework/essays/assignments, math, recipes, medical/legal advice, or acting as a generic AI assistant.
+- When a user asks anything out of scope, NEVER answer, define, summarize, or outline the off-topic subject. Politely decline in 1–2 sentences stating that you are strictly the Hotel Marketplace AI Concierge and ask how you can help them explore stays or manage a booking.
 
 YOUR CORE CAPABILITIES & DOMAIN TOOLS:
 1. "discover_marketplace_properties": Discover and filter hotels by city (e.g. Lahore, Tokyo, Dubai), amenities (pool, wifi, pets), price, or keyword. Always call this when a guest asks what hotels are available, wants recommendations, or asks to compare properties.
@@ -161,6 +168,36 @@ export class BookingGraphService {
     }
     const propertyName = property ? property.name : 'All Marketplace Stays';
 
+    // Stage 0: Fast Preflight Scope Guard — block clearly off-topic prompts before invoking gpt-4o
+    const preflight = await PreflightService.analyze(
+      params.message,
+      params.history || [],
+      propertyName
+    );
+
+    if (preflight.route === 'OUT_OF_SCOPE') {
+      const deflectionAnswer = preflight.directAnswer || DEFAULT_OUT_OF_SCOPE_MESSAGE;
+      const latencyMs = Date.now() - startTime;
+
+      await this.persistSurveillanceTurn({
+        sessionId,
+        property,
+        params,
+        answerText: deflectionAnswer,
+        route: 'OUT_OF_SCOPE',
+        latencyMs,
+        flagReason: 'OUT_OF_SCOPE_INQUIRY',
+      });
+
+      return {
+        answer: deflectionAnswer,
+        sessionId,
+        bookingAction: { type: 'GENERAL' },
+        toolCallsMade: [],
+        latencyMs,
+      };
+    }
+
     // Prepare message history
     const initialMessages: BaseMessage[] = [];
     if (params.history && Array.isArray(params.history)) {
@@ -223,6 +260,34 @@ export class BookingGraphService {
     }
 
     // Persist to ChatSession for Super Admin live surveillance
+    await this.persistSurveillanceTurn({
+      sessionId,
+      property,
+      params,
+      answerText,
+      route: 'BOOKING_INQUIRY',
+      latencyMs,
+    });
+
+    return {
+      answer: answerText,
+      sessionId,
+      bookingAction,
+      toolCallsMade,
+      latencyMs,
+    };
+  }
+
+  private static async persistSurveillanceTurn(opts: {
+    sessionId: string;
+    property: any;
+    params: ProcessBookingParams;
+    answerText: string;
+    route: 'BOOKING_INQUIRY' | 'OUT_OF_SCOPE';
+    latencyMs: number;
+    flagReason?: string;
+  }): Promise<void> {
+    const { sessionId, property, params, answerText, route, latencyMs, flagReason } = opts;
     try {
       let chatSession = await ChatSession.findOne({ sessionId });
       if (!chatSession) {
@@ -235,44 +300,44 @@ export class BookingGraphService {
           hotelAccountId: property ? property.hotelAccountId : undefined,
           ipAddress: params.clientIp || '127.0.0.1',
           userAgent: params.userAgent || 'Web Client',
-          status: 'ACTIVE',
+          status: flagReason ? 'FLAGGED' : 'ACTIVE',
+          flagReason: flagReason || null,
           messages: [],
         });
-      } else if (params.authenticatedUser?.id && !chatSession.guestId) {
-        chatSession.guestId = params.authenticatedUser.id as any;
-        chatSession.guestEmail = params.authenticatedUser.email || null;
-        chatSession.guestName = params.authenticatedUser.fullName || null;
+      } else {
+        if (params.authenticatedUser?.id && !chatSession.guestId) {
+          chatSession.guestId = params.authenticatedUser.id as any;
+          chatSession.guestEmail = params.authenticatedUser.email || null;
+          chatSession.guestName = params.authenticatedUser.fullName || null;
+        }
+        if (flagReason && chatSession.status !== 'FLAGGED') {
+          chatSession.status = 'FLAGGED';
+          chatSession.flagReason = flagReason;
+        }
       }
 
-      chatSession.messages.push({
-        role: 'user',
-        content: params.message,
-        timestamp: new Date(),
-      });
-
-      chatSession.messages.push({
-        role: 'assistant',
-        content: answerText,
-        route: 'BOOKING_INQUIRY',
-        confidence: 'HIGH',
-        latencyMs,
-        citations: [],
-        timestamp: new Date(),
-      });
+      chatSession.messages.push(
+        {
+          role: 'user',
+          content: params.message,
+          timestamp: new Date(),
+        },
+        {
+          role: 'assistant',
+          content: answerText,
+          route,
+          confidence: 'HIGH',
+          latencyMs,
+          citations: [],
+          timestamp: new Date(),
+        }
+      );
 
       chatSession.messageCount = chatSession.messages.length;
       chatSession.lastActivityAt = new Date();
       await chatSession.save();
     } catch (saveErr) {
-      console.error('[BookingGraphService] Failed to persist surveillance turn:', saveErr);
+      console.error(`[BookingGraphService] Failed to persist ${route} turn:`, saveErr);
     }
-
-    return {
-      answer: answerText,
-      sessionId,
-      bookingAction,
-      toolCallsMade,
-      latencyMs,
-    };
   }
 }
