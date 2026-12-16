@@ -17,7 +17,89 @@ export interface AskHotelResult extends RagResponse {
   latencyMs: number;
 }
 
+export interface GroundedEvidenceResult {
+  found: boolean;
+  evidenceText: string;
+  citations: Array<{ documentId: string; title: string; snippet: string; tier: string }>;
+  confidence: 'HIGH' | 'MEDIUM' | 'FALLBACK';
+  passNumber: 1 | 2;
+  latencyMs: number;
+}
+
 export class RagPipelineService {
+  /**
+   * Fast retrieval-only RAG entrypoint for Voice Realtime tool calls.
+   * Skips redundant Preflight LLM classification (already gated by /voice/gate)
+   * and skips full gpt-4o prose synthesis so the Realtime voice model can speak
+   * directly from verified, hydrated evidence with ~2x–3x lower latency.
+   */
+  public static async retrieveGroundedEvidence(params: {
+    query: string;
+    hotelAccountId?: string;
+    propertyId?: string;
+    propertyName?: string;
+    maxTokens?: number;
+  }): Promise<GroundedEvidenceResult> {
+    const startTime = Date.now();
+    const { query, hotelAccountId, propertyId, maxTokens = 1600 } = params;
+
+    const retrieval = await HybridRetriever.retrieve({
+      query: query.trim(),
+      hotelAccountId,
+      propertyId,
+      topK: 5,
+    });
+
+    const gate = await EvidenceGateService.gate({
+      query: query.trim(),
+      hotelAccountId,
+      propertyId,
+      initialCandidates: retrieval.candidates,
+      exactMatchFound: retrieval.exactMatchFound,
+      topScore: retrieval.topScore,
+    });
+
+    if (!gate.canAnswer || gate.candidates.length === 0) {
+      return {
+        found: false,
+        evidenceText: '',
+        citations: [],
+        confidence: 'FALLBACK',
+        passNumber: gate.passNumber,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+
+    const { trimmedCandidates, contextText } = RagGeneratorService.trimContextToTokenBudget(
+      gate.candidates,
+      maxTokens
+    );
+
+    const seenTitles = new Set<string>();
+    const citations = trimmedCandidates
+      .filter((c) => {
+        if (seenTitles.has(c.title)) return false;
+        seenTitles.add(c.title);
+        return true;
+      })
+      .slice(0, 3)
+      .map((c) => ({
+        documentId: c.documentId,
+        title: c.title,
+        snippet: c.text.slice(0, 220) + (c.text.length > 220 ? '...' : ''),
+        tier: c.tier,
+      }));
+
+    return {
+      found: true,
+      evidenceText: contextText,
+      citations,
+      confidence: gate.passNumber === 1 ? 'HIGH' : 'MEDIUM',
+      passNumber: gate.passNumber,
+      latencyMs: Date.now() - startTime,
+    };
+  }
+
   /**
    * Main entrypoint for asking questions about a hotel / property.
    * Runs the complete 7-stage defensive RAG pipeline.

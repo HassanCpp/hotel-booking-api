@@ -55,12 +55,43 @@ export function getRealtimeToolDefinitions(): RealtimeToolDefinition[] {
 export interface CreateVoiceSessionParams {
   propertyId?: string;
   sessionId?: string;
-  authenticatedUser?: { id?: string; email?: string; fullName?: string };
+  turnMode?: 'HANDS_FREE' | 'PUSH_TO_TALK';
+  noiseReduction?: 'near_field' | 'far_field' | 'none';
+  interruptResponse?: boolean;
+  authenticatedUser?: { id?: string; email?: string; fullName?: string; role?: string };
   clientIp?: string;
   userAgent?: string;
 }
 
 export class VoiceRealtimeService {
+  /**
+   * Resolves updated system instructions when a guest navigates to a different property mid-call.
+   */
+  static async buildContextUpdate(params: {
+    propertyId?: string;
+    authenticatedUser?: { id?: string; email?: string; fullName?: string; role?: string };
+  }) {
+    let property: any = null;
+    if (params.propertyId) {
+      property = await resolveProperty(params.propertyId);
+    }
+
+    const propertyName = property ? property.name : 'All Marketplace Stays';
+    const propertyIdStr = property ? property._id.toString() : '';
+    const instructions = buildBookingSystemPrompt(
+      propertyName,
+      propertyIdStr,
+      params.authenticatedUser,
+      true
+    );
+
+    return {
+      propertyId: propertyIdStr || undefined,
+      propertyName,
+      instructions,
+    };
+  }
+
   /**
    * Mints a short-lived OpenAI Realtime ephemeral client secret for WebRTC
    * and registers/updates the Voice ChatSession for Super Admin surveillance.
@@ -91,6 +122,23 @@ export class VoiceRealtimeService {
     );
     const tools = getRealtimeToolDefinitions();
 
+    const turnDetection =
+      params.turnMode === 'PUSH_TO_TALK'
+        ? null
+        : {
+            type: 'semantic_vad',
+            eagerness: 'medium',
+            create_response: false,
+            interrupt_response: params.interruptResponse ?? true,
+          };
+
+    const noiseReductionConfig =
+      params.noiseReduction === 'none'
+        ? null
+        : {
+            type: params.noiseReduction || 'near_field',
+          };
+
     const response = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
       method: 'POST',
       headers: {
@@ -110,18 +158,11 @@ export class VoiceRealtimeService {
           tool_choice: 'auto',
           audio: {
             input: {
-              noise_reduction: {
-                type: 'far_field',
-              },
+              noise_reduction: noiseReductionConfig,
               transcription: {
                 model: 'gpt-4o-mini-transcribe',
               },
-              turn_detection: {
-                type: 'semantic_vad',
-                eagerness: 'low',
-                create_response: false,
-                interrupt_response: false,
-              },
+              turn_detection: turnDetection,
             },
             output: {
               voice,
@@ -137,36 +178,38 @@ export class VoiceRealtimeService {
       throw new Error(msg);
     }
 
-    // Persist/update surveillance ChatSession record
-    try {
-      let chatSession = await ChatSession.findOne({ sessionId });
-      if (!chatSession) {
-        chatSession = new ChatSession({
-          sessionId,
-          channel: 'VOICE',
-          guestId: params.authenticatedUser?.id || null,
-          guestEmail: params.authenticatedUser?.email || null,
-          guestName: params.authenticatedUser?.fullName || null,
-          propertyId: property ? property._id : undefined,
-          hotelAccountId: property ? property.hotelAccountId : undefined,
-          ipAddress: params.clientIp || '127.0.0.1',
-          userAgent: params.userAgent || 'WebRTC Voice Client',
-          status: 'ACTIVE',
-          messages: [],
-        });
-      } else {
-        chatSession.channel = 'VOICE';
-        if (params.authenticatedUser?.id && !chatSession.guestId) {
-          chatSession.guestId = params.authenticatedUser.id as any;
-          chatSession.guestEmail = params.authenticatedUser.email || null;
-          chatSession.guestName = params.authenticatedUser.fullName || null;
+    // Persist/update surveillance ChatSession asynchronously so connect latency is not blocked by DB writes
+    void (async () => {
+      try {
+        let chatSession = await ChatSession.findOne({ sessionId });
+        if (!chatSession) {
+          chatSession = new ChatSession({
+            sessionId,
+            channel: 'VOICE',
+            guestId: params.authenticatedUser?.id || null,
+            guestEmail: params.authenticatedUser?.email || null,
+            guestName: params.authenticatedUser?.fullName || null,
+            propertyId: property ? property._id : undefined,
+            hotelAccountId: property ? property.hotelAccountId : undefined,
+            ipAddress: params.clientIp || '127.0.0.1',
+            userAgent: params.userAgent || 'WebRTC Voice Client',
+            status: 'ACTIVE',
+            messages: [],
+          });
+        } else {
+          chatSession.channel = 'VOICE';
+          if (params.authenticatedUser?.id && !chatSession.guestId) {
+            chatSession.guestId = params.authenticatedUser.id as any;
+            chatSession.guestEmail = params.authenticatedUser.email || null;
+            chatSession.guestName = params.authenticatedUser.fullName || null;
+          }
+          chatSession.lastActivityAt = new Date();
         }
-        chatSession.lastActivityAt = new Date();
+        await chatSession.save();
+      } catch (err) {
+        console.error('[VoiceRealtimeService] Failed to persist surveillance session:', err);
       }
-      await chatSession.save();
-    } catch (err) {
-      console.error('[VoiceRealtimeService] Failed to persist surveillance session:', err);
-    }
+    })();
 
     return {
       ephemeralKey: data.value as string,
@@ -186,7 +229,7 @@ export class VoiceRealtimeService {
     toolName: string;
     argumentsJson: string | Record<string, any>;
     sessionId?: string;
-    authenticatedUser?: { id?: string; email?: string; fullName?: string };
+    authenticatedUser?: { id?: string; email?: string; fullName?: string; role?: string };
   }) {
     const startTime = Date.now();
     const targetTool: any = bookingTools.find((t) => t.name === params.toolName);
@@ -216,8 +259,9 @@ export class VoiceRealtimeService {
       }
     }
 
-    const rawResult = await runWithBookingAuthContext(params.authenticatedUser, () =>
-      targetTool.invoke(parsedArgs)
+    const rawResult = await runWithBookingAuthContext(
+      { ...(params.authenticatedUser || {}), channel: 'VOICE' },
+      () => targetTool.invoke(parsedArgs)
     );
     const outputStr = typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
 
@@ -329,6 +373,7 @@ export class VoiceRealtimeService {
     transcript: string;
     history?: ChatMessage[];
     propertyId?: string;
+    propertyName?: string;
     sessionId?: string;
   }): Promise<{
     allowed: boolean;
@@ -340,29 +385,27 @@ export class VoiceRealtimeService {
       return { allowed: false, route: 'OUT_OF_SCOPE', refusalText: DEFAULT_OUT_OF_SCOPE_MESSAGE };
     }
 
-    let propertyName = 'All Marketplace Stays';
-    if (params.propertyId) {
+    // Use client-supplied propertyName when available to skip per-turn MongoDB lookup
+    let propertyName = params.propertyName?.trim() || 'All Marketplace Stays';
+    if (!params.propertyName && params.propertyId) {
       const prop = await resolveProperty(params.propertyId);
       if (prop?.name) propertyName = prop.name;
     }
 
-    const preflight = await PreflightService.analyze(
+    const verdict = await PreflightService.classifyVoiceTurn(
       clean,
       Array.isArray(params.history) ? params.history : [],
       propertyName
     );
 
-    if (preflight.route === 'OUT_OF_SCOPE') {
-      const refusalText = preflight.directAnswer || DEFAULT_OUT_OF_SCOPE_MESSAGE;
+    if (!verdict.allowed) {
+      const refusalText = verdict.refusalText || DEFAULT_OUT_OF_SCOPE_MESSAGE;
       if (params.sessionId) {
-        try {
-          await ChatSession.findOneAndUpdate(
-            { sessionId: params.sessionId },
-            { status: 'FLAGGED', flagReason: 'OUT_OF_SCOPE_INQUIRY' }
-          );
-        } catch {
-          // ignore surveillance flag failure
-        }
+        // Non-blocking surveillance flag update
+        void ChatSession.findOneAndUpdate(
+          { sessionId: params.sessionId },
+          { status: 'FLAGGED', flagReason: 'OUT_OF_SCOPE_INQUIRY' }
+        ).catch(() => {});
       }
       return {
         allowed: false,
@@ -373,7 +416,7 @@ export class VoiceRealtimeService {
 
     return {
       allowed: true,
-      route: preflight.route,
+      route: verdict.route,
     };
   }
 }

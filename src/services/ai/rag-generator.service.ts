@@ -18,8 +18,13 @@ export interface RagResponse {
 }
 
 export class RagGeneratorService {
+  private static openaiClient: OpenAI | null = null;
+
   private static getOpenAI(): OpenAI {
-    return new OpenAI({ apiKey: env.OPENAI_API_KEY });
+    if (!this.openaiClient) {
+      this.openaiClient = new OpenAI({ apiKey: env.OPENAI_API_KEY });
+    }
+    return this.openaiClient;
   }
 
   /**

@@ -8,15 +8,21 @@ import { Booking } from '../../models/Booking';
 import { User } from '../../models/User';
 import { HotelAccount } from '../../models/HotelAccount';
 import { Policy } from '../../models/Policy';
+import { PromoCode } from '../../models/PromoCode';
 import { checkAvailability, reserveRooms, releaseRooms } from '../../utils/availability';
 import { calculateStayPricing, normalizeDate } from '../../utils/rateEngine';
 import { generateBookingReference } from '../../utils/bookingReference';
+import { sendBookingConfirmationEmail } from '../../utils/email';
+import { logActivity } from '../../utils/logActivity';
+import { expireAbandonedPendingBookings } from '../../utils/bookingExpiry';
 import { RagPipelineService } from './rag-pipeline.service';
 
 export interface BookingAuthContext {
   id?: string;
   email?: string;
   fullName?: string;
+  role?: string;
+  channel?: 'TEXT' | 'VOICE';
 }
 
 const bookingAuthStorage = new AsyncLocalStorage<BookingAuthContext | undefined>();
@@ -92,7 +98,7 @@ export const discoverMarketplacePropertiesTool = tool(
         const qEscaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         filter['$or'] = [
           { name: new RegExp(qEscaped, 'i') },
-          { shortDescription: new RegExp(qEscaped, 'i') },
+          { description: new RegExp(qEscaped, 'i') },
           { 'address.city': new RegExp(qEscaped, 'i') },
           { 'address.country': new RegExp(qEscaped, 'i') },
         ];
@@ -104,31 +110,44 @@ export const discoverMarketplacePropertiesTool = tool(
         .limit(maxPrice ? 25 : 8)
         .lean();
 
-      const enrichList = async (list: any[]) =>
-        Promise.all(
-          list.map(async (p) => {
-            const room = await RoomType.findOne({ propertyId: p._id, isActive: true })
-              .sort({ basePricePerNight: 1 })
-              .select('basePricePerNight name')
-              .lean();
-            const currency =
-              currencyMap.get(p.hotelAccountId?.toString() || '') || 'PKR';
-            return {
-              id: p._id.toString(),
-              name: p.name,
-              slug: p.slug,
-              propertyType: p.propertyType,
-              city: p.address.city,
-              country: p.address.country,
-              currency,
-              startingPrice: room ? room.basePricePerNight : null,
-              startingRoomName: room ? room.name : null,
-              rating: p.averageRating,
-              reviewCount: p.reviewCount,
-              keyAmenities: p.amenities?.slice(0, 6),
-            };
-          })
+      const enrichList = async (list: any[]) => {
+        if (list.length === 0) return [];
+        const propIds = list.map((p) => p._id);
+        const lowestRooms = await RoomType.aggregate([
+          { $match: { propertyId: { $in: propIds }, isActive: true } },
+          { $sort: { basePricePerNight: 1 } },
+          {
+            $group: {
+              _id: '$propertyId',
+              basePricePerNight: { $first: '$basePricePerNight' },
+              name: { $first: '$name' },
+            },
+          },
+        ]);
+        const roomMap = new Map<string, { basePricePerNight: number; name: string }>(
+          lowestRooms.map((r: any) => [r._id.toString(), r])
         );
+
+        return list.map((p) => {
+          const room = roomMap.get(p._id.toString());
+          const currency =
+            currencyMap.get(p.hotelAccountId?.toString() || '') || 'PKR';
+          return {
+            id: p._id.toString(),
+            name: p.name,
+            slug: p.slug,
+            propertyType: p.propertyType,
+            city: p.address.city,
+            country: p.address.country,
+            currency,
+            startingPrice: room ? room.basePricePerNight : null,
+            startingRoomName: room ? room.name : null,
+            rating: p.averageRating,
+            reviewCount: p.reviewCount,
+            keyAmenities: p.amenities?.slice(0, 6),
+          };
+        });
+      };
 
       if (!properties || properties.length === 0) {
         // Fallback: return active published properties if specific filter had 0 results
@@ -187,6 +206,42 @@ export const askPropertyPoliciesRAGTool = tool(
       let resolvedProp = null;
       if (propertyNameOrId) {
         resolvedProp = await resolveProperty(propertyNameOrId);
+      }
+
+      // Fast-path for Voice Realtime: return hydrated evidence snippets directly so the
+      // Realtime model speaks grounded facts without paying for 2 extra serial LLM calls.
+      const authCtx = getBookingAuthContext();
+      if (authCtx?.channel === 'VOICE') {
+        const evidence = await RagPipelineService.retrieveGroundedEvidence({
+          propertyId: resolvedProp ? resolvedProp._id.toString() : undefined,
+          hotelAccountId: resolvedProp?.hotelAccountId ? resolvedProp.hotelAccountId.toString() : undefined,
+          propertyName: resolvedProp ? resolvedProp.name : 'All Marketplace Stays',
+          query: question,
+        });
+
+        if (!evidence.found) {
+          return JSON.stringify({
+            propertyName: resolvedProp ? resolvedProp.name : 'Marketplace Platform Knowledge',
+            found: false,
+            answer: `No verified policy details were found regarding that for ${
+              resolvedProp ? resolvedProp.name : 'this property'
+            }. Politely advise the guest to confirm directly with the front desk upon arrival.`,
+            confidence: 'FALLBACK',
+            citations: [],
+            latencyMs: evidence.latencyMs,
+          });
+        }
+
+        return JSON.stringify({
+          propertyName: resolvedProp ? resolvedProp.name : 'Marketplace Platform Knowledge',
+          found: true,
+          verifiedPolicyEvidence: evidence.evidenceText,
+          instruction:
+            'Answer concisely using ONLY the verifiedPolicyEvidence above. State exact fees, hours, and rules without meta-phrases.',
+          confidence: evidence.confidence,
+          citations: evidence.citations,
+          latencyMs: evidence.latencyMs,
+        });
       }
 
       const result = await RagPipelineService.ask({
@@ -436,18 +491,49 @@ export const executeReservationTool = tool(
     idempotencyKey,
   }) => {
     try {
+      expireAbandonedPendingBookings().catch(() => {});
+
       const property = await resolveProperty(propertyIdOrName);
       if (!property) {
         return JSON.stringify({ error: `Property not found for identifier "${propertyIdOrName}".` });
       }
+      if (property.status !== 'PUBLISHED') {
+        return JSON.stringify({ error: `"${property.name}" is currently not available for reservations.` });
+      }
+
+      const hotel = await HotelAccount.findById(property.hotelAccountId).lean();
+      if (!hotel || hotel.status !== 'ACTIVE') {
+        return JSON.stringify({ error: `"${property.name}" is currently not accepting reservations.` });
+      }
+
+      // Validate dates strictly (critical for voice ASR date mishearings)
+      const dIn = normalizeDate(checkIn);
+      const dOut = normalizeDate(checkOut);
+      const today = normalizeDate(new Date());
+      if (isNaN(dIn.getTime()) || isNaN(dOut.getTime())) {
+        return JSON.stringify({ error: 'Invalid check-in or check-out date format. Please use YYYY-MM-DD.' });
+      }
+      if (dIn < today) {
+        return JSON.stringify({
+          error: `Check-in date (${dIn.toISOString().split('T')[0]}) cannot be in the past. Please confirm upcoming dates.`,
+        });
+      }
+      if (dOut <= dIn) {
+        return JSON.stringify({ error: 'Check-out date must be strictly after check-in date.' });
+      }
+      const nights = Math.round((dOut.getTime() - dIn.getTime()) / (1000 * 60 * 60 * 24));
+      if (nights < 1) {
+        return JSON.stringify({ error: 'A minimum stay of 1 night is required.' });
+      }
 
       let roomType = null;
       if (Types.ObjectId.isValid(roomTypeId)) {
-        roomType = await RoomType.findById(roomTypeId);
+        roomType = await RoomType.findOne({ _id: roomTypeId, propertyId: property._id, isActive: true });
       }
       if (!roomType) {
         roomType = await RoomType.findOne({
           propertyId: property._id,
+          isActive: true,
           name: new RegExp(roomTypeId.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
         });
       }
@@ -456,8 +542,20 @@ export const executeReservationTool = tool(
           .sort({ basePricePerNight: 1 });
       }
 
-      if (!roomType) {
-        return JSON.stringify({ error: `Room type "${roomTypeId}" not found for ${property.name}.` });
+      if (!roomType || !roomType.isActive) {
+        return JSON.stringify({ error: `Active room type "${roomTypeId}" not found for ${property.name}.` });
+      }
+
+      const roomCount = Math.max(1, rooms || 1);
+      const adultCount = Math.max(1, adults || 1);
+      const childCount = Math.max(0, children || 0);
+      const maxAdults = (roomType.maxOccupancy?.adults || 2) * roomCount;
+      const maxChildren = (roomType.maxOccupancy?.children || 0) * roomCount;
+      const totalCapacity = maxAdults + maxChildren;
+      if (adultCount > maxAdults || adultCount + childCount > totalCapacity) {
+        return JSON.stringify({
+          error: `Requested guests (${adultCount} adults, ${childCount} children) exceed maximum capacity of ${totalCapacity} guests (${maxAdults} adults max) for ${roomCount} "${roomType.name}" room(s).`,
+        });
       }
 
       const idKey = idempotencyKey || `agent-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
@@ -481,7 +579,7 @@ export const executeReservationTool = tool(
         propertyId: property._id,
         checkIn,
         checkOut,
-        requestedRooms: rooms,
+        requestedRooms: roomCount,
       });
 
       if (!avail.isAvailable) {
@@ -490,15 +588,24 @@ export const executeReservationTool = tool(
         });
       }
 
-      // Calculate Pricing
+      // Calculate pricing & validate promo code strictly BEFORE locking rooms
       const pricing = await calculateStayPricing({
         roomTypeId: roomType._id,
         hotelAccountId: property.hotelAccountId,
         checkIn,
         checkOut,
-        rooms,
+        rooms: roomCount,
         promoCode,
       });
+
+      if (promoCode && promoCode.trim()) {
+        const requestedCode = promoCode.trim().toUpperCase();
+        if (!pricing.promoCode || pricing.promoCode !== requestedCode || (pricing.discount || 0) <= 0) {
+          return JSON.stringify({
+            error: `Promo code "${requestedCode}" is invalid, expired, or does not meet minimum stay requirements. Please confirm if you would like to book without it.`,
+          });
+        }
+      }
 
       // Atomically reserve rooms
       await reserveRooms({
@@ -507,14 +614,11 @@ export const executeReservationTool = tool(
         hotelAccountId: property.hotelAccountId,
         checkIn,
         checkOut,
-        rooms,
+        rooms: roomCount,
       });
 
       // Create Booking
-      const bookingReference = await generateBookingReference(property.slug || 'stay');
-      const dIn = normalizeDate(checkIn);
-      const dOut = normalizeDate(checkOut);
-      const nights = Math.max(1, Math.round((dOut.getTime() - dIn.getTime()) / (1000 * 60 * 60 * 24)));
+      const bookingReference = await generateBookingReference(hotel.slug || property.slug || 'stay');
 
       // Link directly to authenticated user account first, or fallback to registered email match
       const authCtx = getBookingAuthContext();
@@ -551,9 +655,9 @@ export const executeReservationTool = tool(
         checkIn: dIn,
         checkOut: dOut,
         nights,
-        rooms: rooms,
-        adults: Math.max(1, adults),
-        children: Math.max(0, children),
+        rooms: roomCount,
+        adults: adultCount,
+        children: childCount,
         pricing,
         status: 'PENDING',
         paymentStatus: 'UNPAID',
@@ -561,6 +665,55 @@ export const executeReservationTool = tool(
         source: 'AGENT',
         specialRequests: specialRequests || '',
         hasReview: false,
+      });
+
+      if (pricing.promoCode) {
+        await PromoCode.findOneAndUpdate(
+          { hotelAccountId: property.hotelAccountId, code: pricing.promoCode },
+          { $inc: { currentUses: 1 } }
+        );
+      }
+
+      // Fire-and-forget confirmation email & audit log
+      Policy.findOne({ propertyId: property._id })
+        .lean()
+        .then((policy) =>
+          sendBookingConfirmationEmail({
+            to: booking.guest.email,
+            guestName: booking.guest.fullName,
+            bookingReference: booking.bookingReference,
+            propertyName: property.name,
+            roomTypeName: roomType.name,
+            checkIn: booking.checkIn,
+            checkOut: booking.checkOut,
+            nights: booking.nights,
+            rooms: booking.rooms,
+            totalAmount: booking.pricing.totalAmount,
+            currency: booking.pricing.currency,
+            cancellationPolicy: policy?.cancellationPolicy,
+            propertyAddress:
+              property.address?.formattedAddress ||
+              `${property.address?.city || ''}, ${property.address?.country || ''}`,
+            propertyPhone: property.contactPhone,
+            specialRequests: booking.specialRequests,
+          })
+        )
+        .catch((e) => console.error('[AI Booking Email Error]', e));
+
+      logActivity({
+        tenantId: property.hotelAccountId,
+        actorId: guestUserId || booking._id,
+        actorRole: 'HOTEL_ADMIN',
+        action: 'BOOKING_CREATED',
+        targetType: 'Booking',
+        targetId: booking._id,
+        metadata: {
+          reference: booking.bookingReference,
+          property: property.name,
+          source: 'AGENT',
+          channel: authCtx?.channel || 'TEXT',
+          totalAmount: booking.pricing.totalAmount,
+        },
       });
 
       return JSON.stringify({
@@ -677,16 +830,35 @@ export const cancelReservationTool = tool(
     try {
       const cleanRef = bookingReference.toUpperCase().trim();
       const cleanEmail = guestEmail.toLowerCase().trim();
+      const escapedEmail = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
       const booking = await Booking.findOne({
         bookingReference: cleanRef,
-        'guest.email': cleanEmail,
+        $or: [
+          { 'guest.email': cleanEmail },
+          { 'guest.email': { $regex: new RegExp(`^${escapedEmail}$`, 'i') } },
+        ],
       });
 
       if (!booking) {
         return JSON.stringify({
           error: `No reservation found matching reference "${cleanRef}" and email "${cleanEmail}".`,
         });
+      }
+
+      // Enforce ownership for logged-in guests so one guest cannot cancel another guest's booking
+      const authCtx = getBookingAuthContext();
+      if (authCtx?.role === 'GUEST') {
+        const matchesUserId =
+          Boolean(authCtx.id) && booking.guest.guestUserId?.toString() === authCtx.id;
+        const matchesAuthEmail =
+          Boolean(authCtx.email) &&
+          booking.guest.email.toLowerCase().trim() === authCtx.email!.toLowerCase().trim();
+        if (!matchesUserId && !matchesAuthEmail) {
+          return JSON.stringify({
+            error: 'You are only authorized to cancel reservations belonging to your signed-in account.',
+          });
+        }
       }
 
       if (booking.status === 'CANCELLED') {
@@ -709,6 +881,18 @@ export const cancelReservationTool = tool(
         checkOut: booking.checkOut,
         rooms: booking.rooms || 1,
       });
+
+      // Restore promo code usage if applied
+      if (booking.pricing?.promoCode) {
+        await PromoCode.findOneAndUpdate(
+          {
+            hotelAccountId: booking.hotelAccountId,
+            code: booking.pricing.promoCode,
+            currentUses: { $gt: 0 },
+          },
+          { $inc: { currentUses: -1 } }
+        );
+      }
 
       // Update booking status
       booking.status = 'CANCELLED';

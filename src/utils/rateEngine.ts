@@ -31,68 +31,55 @@ export function normalizeDate(date: Date | string): Date {
 }
 
 /**
- * Resolves the effective rate for a single calendar night.
- * Hierarchy:
- * 1. Availability.rateOverride (per-date override set by admin)
- * 2. Active RatePlan with highest priority
- * 3. RoomType.basePricePerNight
+ * Pure helper computing effective rate for a single night from pre-fetched Availability and RatePlans.
  */
-export async function resolveNightRate(params: {
-  roomTypeId: Types.ObjectId | string;
+function resolveNightRateFromPrefetched(params: {
   date: Date;
   nightsCount: number;
   bookingLeadDays: number;
   basePrice: number;
-}): Promise<ResolveRateResult> {
+  avail?: { rateOverride?: number } | null;
+  activePlans: Array<{
+    name: string;
+    validFrom: Date;
+    validTo: Date;
+    daysOfWeek?: number[];
+    minNights?: number;
+    maxNights?: number;
+    advanceBookingDays?: number;
+    adjustmentType: string;
+    adjustmentValue: number;
+  }>;
+}): ResolveRateResult {
   const normalizedDate = normalizeDate(params.date);
 
-  // 1. Check Date-level override in Availability
-  const avail = await Availability.findOne({
-    roomTypeId: params.roomTypeId,
-    date: normalizedDate,
-  }).lean();
-
-  if (avail && typeof avail.rateOverride === 'number' && avail.rateOverride > 0) {
+  if (params.avail && typeof params.avail.rateOverride === 'number' && params.avail.rateOverride > 0) {
     return {
-      effectiveRate: avail.rateOverride,
+      effectiveRate: params.avail.rateOverride,
       source: 'DATE_OVERRIDE',
     };
   }
 
-  // 2. Query active RatePlans valid for this date
-  const dayOfWeek = normalizedDate.getUTCDay(); // 0 = Sun, 6 = Sat
+  const dayOfWeek = normalizedDate.getUTCDay();
+  const dateMs = normalizedDate.getTime();
 
-  const activePlans = await RatePlan.find({
-    roomTypeId: params.roomTypeId,
-    isActive: true,
-    validFrom: { $lte: normalizedDate },
-    validTo: { $gte: normalizedDate },
-  })
-    .sort({ priority: -1 })
-    .lean();
-
-  for (const plan of activePlans) {
-    // Check days of week restriction if defined
+  for (const plan of params.activePlans) {
+    if (normalizeDate(plan.validFrom).getTime() > dateMs || normalizeDate(plan.validTo).getTime() < dateMs) {
+      continue;
+    }
     if (plan.daysOfWeek && plan.daysOfWeek.length > 0 && !plan.daysOfWeek.includes(dayOfWeek)) {
       continue;
     }
-
-    // Check minimum nights
     if (plan.minNights && params.nightsCount < plan.minNights) {
       continue;
     }
-
-    // Check maximum nights
     if (plan.maxNights && params.nightsCount > plan.maxNights) {
       continue;
     }
-
-    // Check early-bird advance booking days
     if (plan.advanceBookingDays && params.bookingLeadDays < plan.advanceBookingDays) {
       continue;
     }
 
-    // Calculate adjusted rate
     let calculatedRate = params.basePrice;
     if (plan.adjustmentType === 'FIXED_PRICE') {
       calculatedRate = plan.adjustmentValue;
@@ -109,11 +96,51 @@ export async function resolveNightRate(params: {
     };
   }
 
-  // 3. Fallback to base rate
   return {
     effectiveRate: params.basePrice,
     source: 'BASE_RATE',
   };
+}
+
+/**
+ * Resolves the effective rate for a single calendar night.
+ * Hierarchy:
+ * 1. Availability.rateOverride (per-date override set by admin)
+ * 2. Active RatePlan with highest priority
+ * 3. RoomType.basePricePerNight
+ */
+export async function resolveNightRate(params: {
+  roomTypeId: Types.ObjectId | string;
+  date: Date;
+  nightsCount: number;
+  bookingLeadDays: number;
+  basePrice: number;
+}): Promise<ResolveRateResult> {
+  const normalizedDate = normalizeDate(params.date);
+
+  const [avail, activePlans] = await Promise.all([
+    Availability.findOne({
+      roomTypeId: params.roomTypeId,
+      date: normalizedDate,
+    }).lean(),
+    RatePlan.find({
+      roomTypeId: params.roomTypeId,
+      isActive: true,
+      validFrom: { $lte: normalizedDate },
+      validTo: { $gte: normalizedDate },
+    })
+      .sort({ priority: -1 })
+      .lean(),
+  ]);
+
+  return resolveNightRateFromPrefetched({
+    date: normalizedDate,
+    nightsCount: params.nightsCount,
+    bookingLeadDays: params.bookingLeadDays,
+    basePrice: params.basePrice,
+    avail,
+    activePlans,
+  });
 }
 
 export interface CalculatePricingParams {
@@ -156,19 +183,66 @@ export async function calculateStayPricing(
   let dominantRatePlan: string | undefined = undefined;
   const nightsBreakdown: Array<{ date: string; rate: number }> = [];
 
+  const dateList: Date[] = [];
   for (let i = 0; i < nights; i++) {
-    const currentDate = new Date(checkIn.getTime() + i * 24 * 60 * 60 * 1000);
+    dateList.push(new Date(checkIn.getTime() + i * 24 * 60 * 60 * 1000));
+  }
+  const lastNight = dateList[dateList.length - 1];
+
+  const hasManualOverride =
+    typeof params.rateOverridePerNight === 'number' && params.rateOverridePerNight >= 0;
+
+  // Batch-fetch per-date Availability overrides, RatePlans, Hotel currency, and optional PromoCode in parallel
+  const [avails, activePlans, hotelAccount, promo] = await Promise.all([
+    hasManualOverride
+      ? Promise.resolve([])
+      : Availability.find({
+          roomTypeId: roomType._id,
+          date: { $in: dateList },
+        })
+          .select('date rateOverride')
+          .lean(),
+    hasManualOverride
+      ? Promise.resolve([])
+      : RatePlan.find({
+          roomTypeId: roomType._id,
+          isActive: true,
+          validFrom: { $lte: lastNight },
+          validTo: { $gte: checkIn },
+        })
+          .sort({ priority: -1 })
+          .lean(),
+    HotelAccount.findById(params.hotelAccountId).select('currency').lean(),
+    params.promoCode && params.promoCode.trim()
+      ? PromoCode.findOne({
+          hotelAccountId: params.hotelAccountId,
+          code: params.promoCode.trim().toUpperCase(),
+          isActive: true,
+          validFrom: { $lte: checkIn },
+          validTo: { $gte: checkOut },
+        }).lean()
+      : Promise.resolve(null),
+  ]);
+
+  const availByDate = new Map<string, { rateOverride?: number }>();
+  for (const a of avails) {
+    availByDate.set(normalizeDate(a.date).toISOString().split('T')[0], a);
+  }
+
+  for (const currentDate of dateList) {
+    const dateKey = currentDate.toISOString().split('T')[0];
 
     let nightlyRate = roomType.basePricePerNight;
-    if (typeof params.rateOverridePerNight === 'number' && params.rateOverridePerNight >= 0) {
-      nightlyRate = params.rateOverridePerNight;
+    if (hasManualOverride) {
+      nightlyRate = params.rateOverridePerNight!;
     } else {
-      const rateRes = await resolveNightRate({
-        roomTypeId: roomType._id,
+      const rateRes = resolveNightRateFromPrefetched({
         date: currentDate,
         nightsCount: nights,
         bookingLeadDays,
         basePrice: roomType.basePricePerNight,
+        avail: availByDate.get(dateKey),
+        activePlans,
       });
       nightlyRate = rateRes.effectiveRate;
       if (rateRes.ratePlanName) {
@@ -178,7 +252,7 @@ export async function calculateStayPricing(
 
     roomTotal += nightlyRate * rooms;
     nightsBreakdown.push({
-      date: currentDate.toISOString().split('T')[0],
+      date: dateKey,
       rate: nightlyRate,
     });
   }
@@ -193,44 +267,31 @@ export async function calculateStayPricing(
   let discount = 0;
   let appliedPromoCode: string | undefined = undefined;
 
-  if (params.promoCode && params.promoCode.trim()) {
-    const promo = await PromoCode.findOne({
-      hotelAccountId: params.hotelAccountId,
-      code: params.promoCode.trim().toUpperCase(),
-      isActive: true,
-      validFrom: { $lte: checkIn },
-      validTo: { $gte: checkOut },
-    }).lean();
+  if (promo) {
+    const meetsMinNights = !promo.minNights || nights >= promo.minNights;
+    const meetsMinBooking = !promo.minBookingAmount || roomTotal >= promo.minBookingAmount;
+    const meetsMaxUses = !promo.maxUses || promo.currentUses < promo.maxUses;
+    const meetsRoomType =
+      !promo.applicableRoomTypes ||
+      promo.applicableRoomTypes.length === 0 ||
+      promo.applicableRoomTypes.some(
+        (rtId) => rtId.toString() === roomType._id.toString()
+      );
 
-    if (promo) {
-      const meetsMinNights = !promo.minNights || nights >= promo.minNights;
-      const meetsMinBooking = !promo.minBookingAmount || roomTotal >= promo.minBookingAmount;
-      const meetsMaxUses = !promo.maxUses || promo.currentUses < promo.maxUses;
-      const meetsRoomType =
-        !promo.applicableRoomTypes ||
-        promo.applicableRoomTypes.length === 0 ||
-        promo.applicableRoomTypes.some(
-          (rtId) => rtId.toString() === roomType._id.toString()
-        );
-
-      if (meetsMinNights && meetsMinBooking && meetsMaxUses && meetsRoomType) {
-        if (promo.discountType === 'PERCENTAGE') {
-          let calculatedDiscount = (roomTotal * promo.discountValue) / 100;
-          if (promo.maxDiscountAmount && calculatedDiscount > promo.maxDiscountAmount) {
-            calculatedDiscount = promo.maxDiscountAmount;
-          }
-          discount = Math.round(calculatedDiscount);
-        } else if (promo.discountType === 'FIXED_AMOUNT') {
-          discount = Math.min(roomTotal, promo.discountValue);
+    if (meetsMinNights && meetsMinBooking && meetsMaxUses && meetsRoomType) {
+      if (promo.discountType === 'PERCENTAGE') {
+        let calculatedDiscount = (roomTotal * promo.discountValue) / 100;
+        if (promo.maxDiscountAmount && calculatedDiscount > promo.maxDiscountAmount) {
+          calculatedDiscount = promo.maxDiscountAmount;
         }
-        appliedPromoCode = promo.code;
+        discount = Math.round(calculatedDiscount);
+      } else if (promo.discountType === 'FIXED_AMOUNT') {
+        discount = Math.min(roomTotal, promo.discountValue);
       }
+      appliedPromoCode = promo.code;
     }
   }
 
-  const hotelAccount = await HotelAccount.findById(params.hotelAccountId)
-    .select('currency')
-    .lean();
   const currency = hotelAccount?.currency || 'PKR';
 
   // Taxes (Default 16% GST)

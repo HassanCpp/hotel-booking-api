@@ -28,7 +28,7 @@ export const BookingState = Annotation.Root({
   propertyId: Annotation<string | undefined>,
   propertyName: Annotation<string | undefined>,
   sessionId: Annotation<string>,
-  authUser: Annotation<{ id?: string; email?: string; fullName?: string } | undefined>,
+  authUser: Annotation<{ id?: string; email?: string; fullName?: string; role?: string } | undefined>,
 });
 
 /**
@@ -139,7 +139,7 @@ export interface ProcessBookingParams {
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   clientIp?: string;
   userAgent?: string;
-  authenticatedUser?: { id?: string; email?: string; fullName?: string };
+  authenticatedUser?: { id?: string; email?: string; fullName?: string; role?: string };
 }
 
 export interface ProcessBookingResponse {
@@ -218,17 +218,19 @@ export class BookingGraphService {
       },
     };
 
-    const finalState = await runWithBookingAuthContext(params.authenticatedUser, () =>
-      bookingAgentGraph.invoke(
-        {
-          messages: initialMessages,
-          propertyId: property ? property._id.toString() : undefined,
-          propertyName,
-          sessionId,
-          authUser: params.authenticatedUser,
-        },
-        config
-      )
+    const finalState = await runWithBookingAuthContext(
+      params.authenticatedUser ? { ...params.authenticatedUser, channel: 'TEXT' } : undefined,
+      () =>
+        bookingAgentGraph.invoke(
+          {
+            messages: initialMessages,
+            propertyId: property ? property._id.toString() : undefined,
+            propertyName,
+            sessionId,
+            authUser: params.authenticatedUser,
+          },
+          config
+        )
     );
 
     // Extract latest response and tool activity

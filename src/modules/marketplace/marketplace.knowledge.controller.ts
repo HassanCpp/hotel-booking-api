@@ -173,6 +173,7 @@ export class MarketplaceKnowledgeController {
             id: authReq.user.id,
             email: authReq.user.email,
             fullName: authReq.user.fullName,
+            role: authReq.user.role,
           }
         : undefined;
 
@@ -207,6 +208,7 @@ export class MarketplaceKnowledgeController {
           id: authReq.user.id,
           email: authReq.user.email,
           fullName: authReq.user.fullName,
+          role: authReq.user.role,
         }
       : undefined;
 
@@ -230,7 +232,7 @@ export class MarketplaceKnowledgeController {
   ): Promise<void> {
     try {
       const propertyId = req.params.propertyId || req.body?.propertyId;
-      const { sessionId } = req.body || {};
+      const { sessionId, turnMode, noiseReduction, interruptResponse } = req.body || {};
       const { authenticatedUser, clientIp, userAgent } =
         MarketplaceKnowledgeController.extractClientContext(req);
 
@@ -238,9 +240,42 @@ export class MarketplaceKnowledgeController {
       const data = await VoiceRealtimeService.createSession({
         propertyId: typeof propertyId === 'string' ? propertyId : undefined,
         sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+        turnMode: turnMode === 'PUSH_TO_TALK' || turnMode === 'HANDS_FREE' ? turnMode : undefined,
+        noiseReduction:
+          noiseReduction === 'near_field' || noiseReduction === 'far_field' || noiseReduction === 'none'
+            ? noiseReduction
+            : undefined,
+        interruptResponse: typeof interruptResponse === 'boolean' ? interruptResponse : undefined,
         authenticatedUser,
         clientIp,
         userAgent,
+      });
+
+      res.status(200).json({
+        success: true,
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Phase 10 Voice AI Concierge: Refresh session instructions when guest switches property mid-call
+   */
+  public static async getVoiceContextUpdate(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const { propertyId } = req.body || {};
+      const { authenticatedUser } = MarketplaceKnowledgeController.extractClientContext(req);
+
+      const { VoiceRealtimeService } = await import('../../services/ai/voice-realtime.service');
+      const data = await VoiceRealtimeService.buildContextUpdate({
+        propertyId: typeof propertyId === 'string' ? propertyId : undefined,
+        authenticatedUser,
       });
 
       res.status(200).json({
@@ -334,7 +369,7 @@ export class MarketplaceKnowledgeController {
     next: NextFunction
   ): Promise<void> {
     try {
-      const { transcript, history, propertyId, sessionId } = req.body || {};
+      const { transcript, history, propertyId, propertyName, sessionId } = req.body || {};
       if (!transcript || typeof transcript !== 'string') {
         throw new AppError('transcript is required', 400, 'TRANSCRIPT_REQUIRED');
       }
@@ -344,6 +379,7 @@ export class MarketplaceKnowledgeController {
         transcript,
         history: Array.isArray(history) ? history : [],
         propertyId: typeof propertyId === 'string' ? propertyId : undefined,
+        propertyName: typeof propertyName === 'string' ? propertyName : undefined,
         sessionId: typeof sessionId === 'string' ? sessionId : undefined,
       });
 

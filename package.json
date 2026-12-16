@@ -21,6 +21,7 @@
     "test:rag": "tsx src/scripts/test-rag-pipeline.ts",
     "test:retrieval": "tsx src/scripts/test-comprehensive-retrieval.ts",
     "test:agent": "tsx src/scripts/test-langgraph-booking.ts",
+    "test:voice": "tsx src/scripts/test-voice-agent.ts",
     "test:smith": "tsx src/scripts/test-langsmith-trace.ts"
   },
   "keywords": [],
