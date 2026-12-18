@@ -23,4 +23,9 @@ router.get('/saved-properties', GuestController.getSavedProperties);
 router.post('/saved-properties/:propertyId', GuestController.saveProperty);
 router.delete('/saved-properties/:propertyId', GuestController.unsaveProperty);
 
+// Guest's own AI chat & voice history (strictly scoped to authenticated user)
+router.get('/chats', GuestController.getMyChats);
+router.get('/chats/:sessionId', GuestController.getMyChatDetail);
+router.delete('/chats/:sessionId', GuestController.deleteMyChat);
+
 export const guestRoutes = router;

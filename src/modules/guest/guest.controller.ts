@@ -12,6 +12,7 @@ import { RoomType } from '../../models/RoomType';
 import { HotelAccount } from '../../models/HotelAccount';
 import { Policy } from '../../models/Policy';
 import { PromoCode } from '../../models/PromoCode';
+import { ChatSession } from '../../models/ChatSession';
 import { AppError } from '../../middleware/errorHandler';
 import { env } from '../../config/env';
 import { releaseRooms } from '../../utils/availability';
@@ -506,6 +507,215 @@ export class GuestController {
       res.status(200).json({
         success: true,
         data: { savedProperties: user?.savedProperties || [] },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Build strict ownership filter so guests can ONLY ever access their own chat sessions.
+   */
+  private static buildGuestChatOwnershipFilter(req: AuthRequest): Record<string, any> {
+    const userId = req.user?.id;
+    const userEmail = req.user?.email;
+    const orConditions: Record<string, any>[] = [];
+
+    if (userId && Types.ObjectId.isValid(userId)) {
+      orConditions.push({ guestId: new Types.ObjectId(userId) });
+    }
+    if (userEmail) {
+      orConditions.push({ guestEmail: userEmail.toLowerCase() });
+      if (userEmail !== userEmail.toLowerCase()) {
+        orConditions.push({ guestEmail: userEmail });
+      }
+    }
+
+    if (orConditions.length === 0) {
+      throw new AppError('Unauthorized', 401, 'UNAUTHORIZED');
+    }
+
+    return { $or: orConditions };
+  }
+
+  /**
+   * List past AI chat & voice sessions belonging strictly to the logged-in guest.
+   */
+  static async getMyChats(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const ownershipFilter = GuestController.buildGuestChatOwnershipFilter(req);
+      const { channel, search, page = 1, limit = 25 } = req.query;
+
+      const andConditions: Record<string, any>[] = [
+        ownershipFilter,
+        { messageCount: { $gt: 0 } },
+      ];
+
+      if (channel === 'TEXT' || channel === 'VOICE') {
+        andConditions.push({ channel });
+      }
+
+      if (search && typeof search === 'string' && search.trim()) {
+        const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        andConditions.push({ 'messages.content': { $regex: escaped, $options: 'i' } });
+      }
+
+      const filter = { $and: andConditions };
+      const pageNum = Math.max(1, Number(page) || 1);
+      const limitNum = Math.min(50, Math.max(1, Number(limit) || 25));
+      const skip = (pageNum - 1) * limitNum;
+
+      const [rawSessions, total] = await Promise.all([
+        ChatSession.find(filter)
+          .populate('propertyId', 'name slug city')
+          .select('sessionId channel propertyId messageCount lastActivityAt createdAt messages')
+          .sort({ lastActivityAt: -1 })
+          .skip(skip)
+          .limit(limitNum)
+          .lean(),
+        ChatSession.countDocuments(filter),
+      ]);
+
+      const chats = rawSessions.map((s: any) => {
+        const msgs = Array.isArray(s.messages) ? s.messages : [];
+        const firstUser = msgs.find((m: any) => m.role === 'user');
+        const lastMsg = msgs[msgs.length - 1];
+        const rawTitle = firstUser?.content || lastMsg?.content || 'Hotel Concierge Chat';
+        const title = rawTitle.length > 72 ? `${rawTitle.slice(0, 72).trim()}...` : rawTitle;
+        const previewRaw = lastMsg?.content || '';
+        const lastMessagePreview =
+          previewRaw.length > 110 ? `${previewRaw.slice(0, 110).trim()}...` : previewRaw;
+
+        return {
+          _id: s._id,
+          sessionId: s.sessionId,
+          channel: s.channel || 'TEXT',
+          property: s.propertyId
+            ? {
+                _id: s.propertyId._id,
+                name: s.propertyId.name,
+                slug: s.propertyId.slug,
+                city: s.propertyId.city,
+              }
+            : null,
+          title,
+          lastMessagePreview,
+          lastMessageRole: lastMsg?.role || 'assistant',
+          messageCount: s.messageCount || msgs.length,
+          lastActivityAt: s.lastActivityAt,
+          createdAt: s.createdAt,
+        };
+      });
+
+      res.status(200).json({
+        success: true,
+        data: {
+          chats,
+          pagination: {
+            page: pageNum,
+            limit: limitNum,
+            total,
+            totalPages: Math.ceil(total / limitNum),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Fetch a single past chat session owned by the logged-in guest (with full messages).
+   */
+  static async getMyChatDetail(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const ownershipFilter = GuestController.buildGuestChatOwnershipFilter(req);
+      const rawId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
+      if (!rawId || !rawId.trim()) {
+        throw new AppError('Session identifier is required', 400, 'SESSION_ID_REQUIRED');
+      }
+
+      const idOrSession: Record<string, any>[] = [{ sessionId: rawId.trim() }];
+      if (Types.ObjectId.isValid(rawId.trim())) {
+        idOrSession.push({ _id: new Types.ObjectId(rawId.trim()) });
+      }
+
+      const session: any = await ChatSession.findOne({
+        $and: [ownershipFilter, { $or: idOrSession }],
+      })
+        .populate('propertyId', 'name slug city')
+        .select('sessionId channel propertyId messageCount lastActivityAt createdAt messages')
+        .lean();
+
+      if (!session) {
+        throw new AppError('Chat session not found', 404, 'CHAT_SESSION_NOT_FOUND');
+      }
+
+      const msgs = Array.isArray(session.messages) ? session.messages : [];
+      const firstUser = msgs.find((m: any) => m.role === 'user');
+      const rawTitle = firstUser?.content || 'Hotel Concierge Chat';
+      const title = rawTitle.length > 72 ? `${rawTitle.slice(0, 72).trim()}...` : rawTitle;
+
+      res.status(200).json({
+        success: true,
+        data: {
+          _id: session._id,
+          sessionId: session.sessionId,
+          channel: session.channel || 'TEXT',
+          property: session.propertyId
+            ? {
+                _id: session.propertyId._id,
+                name: session.propertyId.name,
+                slug: session.propertyId.slug,
+                city: session.propertyId.city,
+              }
+            : null,
+          title,
+          messageCount: session.messageCount || msgs.length,
+          lastActivityAt: session.lastActivityAt,
+          createdAt: session.createdAt,
+          messages: msgs.map((m: any) => ({
+            role: m.role,
+            content: m.content,
+            route: m.route,
+            confidence: m.confidence,
+            citations: Array.isArray(m.citations) ? m.citations : [],
+            timestamp: m.timestamp,
+          })),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Delete one of the logged-in guest's own past chat sessions.
+   */
+  static async deleteMyChat(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const ownershipFilter = GuestController.buildGuestChatOwnershipFilter(req);
+      const rawId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
+      if (!rawId || !rawId.trim()) {
+        throw new AppError('Session identifier is required', 400, 'SESSION_ID_REQUIRED');
+      }
+
+      const idOrSession: Record<string, any>[] = [{ sessionId: rawId.trim() }];
+      if (Types.ObjectId.isValid(rawId.trim())) {
+        idOrSession.push({ _id: new Types.ObjectId(rawId.trim()) });
+      }
+
+      const deleted = await ChatSession.findOneAndDelete({
+        $and: [ownershipFilter, { $or: idOrSession }],
+      });
+
+      if (!deleted) {
+        throw new AppError('Chat session not found', 404, 'CHAT_SESSION_NOT_FOUND');
+      }
+
+      res.status(200).json({
+        success: true,
+        message: 'Chat session deleted successfully',
       });
     } catch (error) {
       next(error);

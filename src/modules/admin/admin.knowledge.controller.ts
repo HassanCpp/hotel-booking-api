@@ -167,7 +167,7 @@ export class AdminKnowledgeController {
   }
 
   /**
-   * Super Admin Surveillance: List guest chat sessions platform-wide
+   * Super Admin Surveillance: List guest chat sessions platform-wide with filters, previews & KPI stats
    */
   public static async getChatSessions(
     req: AuthRequest,
@@ -179,48 +179,129 @@ export class AdminKnowledgeController {
         throw new AppError('Super Admin permissions required', 403, 'FORBIDDEN');
       }
 
-      const { propertyId, hotelAccountId, status, search, page = 1, limit = 20 } = req.query;
+      const {
+        propertyId,
+        hotelAccountId,
+        status,
+        channel,
+        dateFrom,
+        dateTo,
+        search,
+        page = 1,
+        limit = 25,
+      } = req.query;
 
       const filter: Record<string, any> = {};
-      if (propertyId) filter.propertyId = propertyId;
-      if (hotelAccountId) filter.hotelAccountId = hotelAccountId;
-      if (status) filter.status = status;
+      if (propertyId && typeof propertyId === 'string') filter.propertyId = propertyId;
+      if (hotelAccountId && typeof hotelAccountId === 'string') filter.hotelAccountId = hotelAccountId;
+      if (status && typeof status === 'string') filter.status = status;
+      if (channel === 'TEXT' || channel === 'VOICE') filter.channel = channel;
 
-      if (search && typeof search === 'string') {
-        const term = search.trim();
+      if (dateFrom || dateTo) {
+        const range: Record<string, Date> = {};
+        if (dateFrom && typeof dateFrom === 'string') {
+          const d = new Date(dateFrom);
+          if (!Number.isNaN(d.getTime())) range.$gte = d;
+        }
+        if (dateTo && typeof dateTo === 'string') {
+          const d = new Date(dateTo);
+          if (!Number.isNaN(d.getTime())) {
+            d.setHours(23, 59, 59, 999);
+            range.$lte = d;
+          }
+        }
+        if (Object.keys(range).length > 0) {
+          filter.lastActivityAt = range;
+        }
+      }
+
+      if (search && typeof search === 'string' && search.trim()) {
+        const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         filter.$or = [
-          { sessionId: { $regex: term, $options: 'i' } },
-          { guestEmail: { $regex: term, $options: 'i' } },
-          { guestName: { $regex: term, $options: 'i' } },
-          { ipAddress: { $regex: term, $options: 'i' } },
-          { 'messages.content': { $regex: term, $options: 'i' } },
+          { sessionId: { $regex: escaped, $options: 'i' } },
+          { guestEmail: { $regex: escaped, $options: 'i' } },
+          { guestName: { $regex: escaped, $options: 'i' } },
+          { ipAddress: { $regex: escaped, $options: 'i' } },
+          { flagReason: { $regex: escaped, $options: 'i' } },
+          { 'messages.content': { $regex: escaped, $options: 'i' } },
         ];
       }
 
-      const skip = (Number(page) - 1) * Number(limit);
+      const pageNum = Math.max(1, Number(page) || 1);
+      const limitNum = Math.min(100, Math.max(1, Number(limit) || 25));
+      const skip = (pageNum - 1) * limitNum;
 
-      const [sessions, total] = await Promise.all([
-        ChatSession.find(filter)
-          .populate('propertyId', 'name city')
-          .populate('hotelAccountId', 'name')
-          .populate('guestId', 'fullName email')
-          .select('-messages') // omit full transcript in list view for performance
+      const [rawSessions, total, statsAgg] = await Promise.all([
+        ChatSession.find(filter, { messages: { $slice: -2 } })
+          .populate('propertyId', 'name slug city')
+          .populate('hotelAccountId', 'name slug')
+          .populate('guestId', 'fullName email role')
           .sort({ lastActivityAt: -1 })
           .skip(skip)
-          .limit(Number(limit))
+          .limit(limitNum)
           .lean(),
         ChatSession.countDocuments(filter),
+        ChatSession.aggregate([
+          {
+            $group: {
+              _id: null,
+              total: { $sum: 1 },
+              active: { $sum: { $cond: [{ $eq: ['$status', 'ACTIVE'] }, 1, 0] } },
+              flagged: { $sum: { $cond: [{ $eq: ['$status', 'FLAGGED'] }, 1, 0] } },
+              resolved: { $sum: { $cond: [{ $eq: ['$status', 'RESOLVED'] }, 1, 0] } },
+              voiceCount: { $sum: { $cond: [{ $eq: ['$channel', 'VOICE'] }, 1, 0] } },
+              textCount: { $sum: { $cond: [{ $ne: ['$channel', 'VOICE'] }, 1, 0] } },
+              totalMessages: { $sum: { $ifNull: ['$messageCount', 0] } },
+            },
+          },
+        ]),
       ]);
+
+      const sessions = rawSessions.map((s: any) => {
+        const tail = Array.isArray(s.messages) ? s.messages : [];
+        const lastMsg = tail[tail.length - 1];
+        const previewRaw = lastMsg?.content || '';
+        const lastMessagePreview =
+          previewRaw.length > 130 ? `${previewRaw.slice(0, 130).trim()}...` : previewRaw;
+        const { messages: _omitted, ...rest } = s;
+        return {
+          ...rest,
+          channel: s.channel || 'TEXT',
+          lastMessagePreview,
+          lastMessageRole: lastMsg?.role || null,
+        };
+      });
+
+      const stats = statsAgg[0]
+        ? {
+            total: statsAgg[0].total || 0,
+            active: statsAgg[0].active || 0,
+            flagged: statsAgg[0].flagged || 0,
+            resolved: statsAgg[0].resolved || 0,
+            voiceCount: statsAgg[0].voiceCount || 0,
+            textCount: statsAgg[0].textCount || 0,
+            totalMessages: statsAgg[0].totalMessages || 0,
+          }
+        : {
+            total: 0,
+            active: 0,
+            flagged: 0,
+            resolved: 0,
+            voiceCount: 0,
+            textCount: 0,
+            totalMessages: 0,
+          };
 
       res.status(200).json({
         success: true,
         data: {
           sessions,
+          stats,
           pagination: {
-            page: Number(page),
-            limit: Number(limit),
+            page: pageNum,
+            limit: limitNum,
             total,
-            totalPages: Math.ceil(total / Number(limit)),
+            totalPages: Math.ceil(total / limitNum),
           },
         },
       });
@@ -230,7 +311,7 @@ export class AdminKnowledgeController {
   }
 
   /**
-   * Super Admin Surveillance: View full session transcript and citations
+   * Super Admin Surveillance: View full session transcript, guest identity, and citations
    */
   public static async getChatSessionById(
     req: AuthRequest,
@@ -244,15 +325,19 @@ export class AdminKnowledgeController {
 
       const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
 
-      let session = await ChatSession.findById(id)
-        .populate('propertyId', 'name city address')
-        .populate('hotelAccountId', 'name slug email')
-        .lean();
+      let session = null;
+      if (Types.ObjectId.isValid(id)) {
+        session = await ChatSession.findById(id)
+          .populate('guestId', 'fullName email role')
+          .populate('propertyId', 'name slug city address')
+          .populate('hotelAccountId', 'name slug email')
+          .lean();
+      }
 
       if (!session) {
-        // Fallback to find by sessionId string
         session = await ChatSession.findOne({ sessionId: id })
-          .populate('propertyId', 'name city address')
+          .populate('guestId', 'fullName email role')
+          .populate('propertyId', 'name slug city address')
           .populate('hotelAccountId', 'name slug email')
           .lean();
       }
@@ -263,7 +348,10 @@ export class AdminKnowledgeController {
 
       res.status(200).json({
         success: true,
-        data: session,
+        data: {
+          ...session,
+          channel: session.channel || 'TEXT',
+        },
       });
     } catch (error) {
       next(error);
@@ -286,30 +374,31 @@ export class AdminKnowledgeController {
       const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const { status, flagReason } = req.body;
 
+      if (!['ACTIVE', 'RESOLVED', 'FLAGGED'].includes(status)) {
+        throw new AppError('Invalid chat session status', 400, 'INVALID_STATUS');
+      }
+
+      const updatePayload = {
+        $set: {
+          status,
+          flagReason: status === 'FLAGGED' ? flagReason || 'FLAGGED_BY_ADMIN' : null,
+        },
+      };
+
       let session = null;
       if (Types.ObjectId.isValid(id)) {
-        session = await ChatSession.findByIdAndUpdate(
-          id,
-          {
-            $set: {
-              status,
-              flagReason: status === 'FLAGGED' ? flagReason || 'FLAGGED_BY_ADMIN' : null,
-            },
-          },
-          { new: true }
-        );
+        session = await ChatSession.findByIdAndUpdate(id, updatePayload, { new: true })
+          .populate('guestId', 'fullName email role')
+          .populate('propertyId', 'name slug city address')
+          .populate('hotelAccountId', 'name slug email')
+          .lean();
       }
       if (!session) {
-        session = await ChatSession.findOneAndUpdate(
-          { sessionId: id },
-          {
-            $set: {
-              status,
-              flagReason: status === 'FLAGGED' ? flagReason || 'FLAGGED_BY_ADMIN' : null,
-            },
-          },
-          { new: true }
-        );
+        session = await ChatSession.findOneAndUpdate({ sessionId: id }, updatePayload, { new: true })
+          .populate('guestId', 'fullName email role')
+          .populate('propertyId', 'name slug city address')
+          .populate('hotelAccountId', 'name slug email')
+          .lean();
       }
 
       if (!session) {
@@ -319,7 +408,10 @@ export class AdminKnowledgeController {
       res.status(200).json({
         success: true,
         message: 'Chat session status updated successfully',
-        data: session,
+        data: {
+          ...session,
+          channel: session.channel || 'TEXT',
+        },
       });
     } catch (error) {
       next(error);
