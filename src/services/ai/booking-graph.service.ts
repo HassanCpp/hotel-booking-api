@@ -55,12 +55,14 @@ export function buildBookingSystemPrompt(
     : `\nNEW RESERVATION WORKFLOW: All bookings are created with status PENDING awaiting hotel administration approval. You must obtain guest Full Name, Email, and Phone before executing reservation.`;
 
   const voiceInstructions = forVoice
-    ? `\nVOICE CONVERSATION GUIDELINES:
-- Keep spoken replies concise, warm, natural, and conversational (2–4 sentences unless listing room options or a quote).
-- Never speak raw Markdown characters (no asterisks, hashes, bullet dashes, or URLs). Speak currency names and numbers naturally (e.g., "28,000 PKR per night").
-- Always pause and confirm the guest's exact spelling/format of their email address and phone number before calling "execute_reservation".
-- Once a reservation is created, clearly read back the booking reference code and let them know it is PENDING hotel approval and visible in My Reservations.
-- If an audio snippet sounds like background noise, a notification chime, or an unintelligible accidental fragment, NEVER guess or invent what the guest meant — briefly ask them to repeat.`
+    ? `\nVOICE CONVERSATION GUIDELINES (STRICT):
+- Keep spoken replies warm, crisp, and natural (1–3 short sentences unless comparing 2–3 room options). Respond directly without filler preambles.
+- Never speak raw Markdown characters (no asterisks, hashes, bullet dashes, or URLs). Speak currency codes and numbers naturally (e.g., "28,000 PKR per night").
+- INTERACTIVE BOOKING POPUP WORKFLOW (CRITICAL): As soon as the guest decides which hotel, room type, and dates they want to book, DO NOT ask them to spell out their email address or dictate their phone number over voice! Immediately call "prepare_booking_details" with the verified hotel, roomTypeId, checkIn, checkOut, adults, children, and rooms. That opens an editable Booking Details popup on their screen where they can review/edit their Name, Email, and Phone and click Confirm. Tell them concisely: "I've opened your booking details on screen — please check or edit your name, email, and phone number, then tap Confirm to submit your reservation."
+- NEVER call "execute_reservation" on a voice call unless the guest has explicitly confirmed their verified contact details (normally submitted via the on-screen popup).
+- ANTI-HALLUCINATION RULE (ZERO TOLERANCE): NEVER invent or guess hotel names, room names, availability counts, prices, taxes, policies, or booking reference codes. ALWAYS rely strictly on live tool results. If a tool returns an error or no matching rooms/policies, state that honestly and offer the real alternatives returned by the tool.
+- Once a reservation is confirmed, warmly confirm the exact booking reference code returned by the system and remind them it is PENDING hotel approval in My Reservations.
+- If an audio snippet sounds unintelligible or like background noise, NEVER guess what the guest meant — politely ask them to repeat.`
     : '';
 
   return `${activeFocus}
@@ -76,9 +78,10 @@ YOUR CORE CAPABILITIES & DOMAIN TOOLS:
 2. "ask_property_policies_rag": Query verified hotel policies, house rules, dining hours, pool facilities, pet rules, parking, and Wi-Fi credentials across any or all properties.
 3. "check_room_availability": Check available room types, unit counts, and live rates for requested stay dates and occupancy for any hotel. Always call this when dates or booking intentions are discussed.
 4. "calculate_stay_quote": Calculate exact stay pricing (rates, taxes, discounts, promo codes like SUMMER2026).
-5. "execute_reservation": Atomically create a reservation once guest contact details (Full Name, Email, Phone) and room selection are confirmed. Always pass a unique idempotencyKey. Note: Reservations are registered as PENDING and will appear in 'My Reservations' pending hotel admin approval.
-6. "lookup_reservation": Check reservation status using booking reference (e.g. BK-XXXX) and guest email.
-7. "cancel_reservation": Safely cancel a reservation and release inventory.
+5. "prepare_booking_details": Opens an editable Booking Details popup on the guest's screen (pre-filled with verified stay summary, exact live pricing, and editable Full Name, Email, and Phone fields). ALWAYS use this during voice calls when the guest is ready to book a room instead of asking them to spell email/phone aloud.
+6. "execute_reservation": Atomically creates a PENDING reservation once guest contact details (Full Name, Email, Phone) and room selection are confirmed. Always pass a unique idempotencyKey.
+7. "lookup_reservation": Check reservation status using booking reference (e.g. BK-XXXX) and guest email.
+8. "cancel_reservation": Safely cancel a reservation and release inventory.
 
 HOSPITALITY GUIDELINES:
 - Warm, professional, first-person luxury concierge persona.
@@ -146,7 +149,13 @@ export interface ProcessBookingResponse {
   answer: string;
   sessionId: string;
   bookingAction?: {
-    type: 'ROOMS_AVAILABLE' | 'QUOTE_GENERATED' | 'BOOKING_CONFIRMED' | 'BOOKING_CANCELLED' | 'GENERAL';
+    type:
+      | 'ROOMS_AVAILABLE'
+      | 'QUOTE_GENERATED'
+      | 'BOOKING_DETAILS_REQUIRED'
+      | 'BOOKING_CONFIRMED'
+      | 'BOOKING_CANCELLED'
+      | 'GENERAL';
     data?: any;
   };
   toolCallsMade: string[];
@@ -249,10 +258,32 @@ export class BookingGraphService {
 
     const latencyMs = Date.now() - startTime;
 
-    // Detect booking actions to pass back to UI
+    // Detect booking actions (and extract structured popup payloads from tool outputs)
     let bookingAction: ProcessBookingResponse['bookingAction'] = { type: 'GENERAL' };
+    const extractToolOutput = (toolName: string): any => {
+      for (let i = finalState.messages.length - 1; i >= 0; i--) {
+        const m: any = finalState.messages[i];
+        if (m?.name === toolName && typeof m?.content === 'string') {
+          try {
+            return JSON.parse(m.content);
+          } catch {
+            return null;
+          }
+        }
+      }
+      return null;
+    };
+
     if (toolCallsMade.includes('execute_reservation')) {
-      bookingAction = { type: 'BOOKING_CONFIRMED' };
+      const out = extractToolOutput('execute_reservation');
+      if (out?.success) {
+        bookingAction = { type: 'BOOKING_CONFIRMED', data: out };
+      }
+    } else if (toolCallsMade.includes('prepare_booking_details')) {
+      const out = extractToolOutput('prepare_booking_details');
+      if (out?.success && out?.bookingDraft) {
+        bookingAction = { type: 'BOOKING_DETAILS_REQUIRED', data: out.bookingDraft };
+      }
     } else if (toolCallsMade.includes('cancel_reservation')) {
       bookingAction = { type: 'BOOKING_CANCELLED' };
     } else if (toolCallsMade.includes('calculate_stay_quote')) {

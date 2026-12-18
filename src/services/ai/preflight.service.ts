@@ -38,9 +38,24 @@ export class PreflightService {
     /^(?:(?:hi|hello|hey|good morning|good afternoon|good evening|thanks|thank you|thank you so much|yes|yeah|yep|yup|no|nope|okay|ok|sure|alright|all right|please|sounds good|go ahead|please go ahead|confirm|confirmed|correct|that works|perfect|great|bye|goodbye)(?:[\s,!.]+\s*)?){1,3}[!?.\s]*$/i;
 
   /**
+   * Zero-latency off-topic blocker for unmistakable non-hospitality domains
+   * (coding/CS, politics, homework/essays, exams, recipes) so violations block in 0ms.
+   */
+  private static readonly FAST_OFF_TOPIC_REGEX =
+    /\b(linked\s*lists?|data\s*structures?|binary\s*(search|tree)|algorithm|python|javascript|typescript|c\+\+|java\s+code|leetcode|sql\s+query|president\s+of|prime\s+minister|george\s+washington|joe\s+biden|donald\s+trump|abraham\s+lincoln|barack\s+obama|write\s+(me\s+)?an?\s+essay|my\s+assignment|homework|ielts|calculus|quadratic\s+equation|recipe\s+for)\b/i;
+
+  /**
+   * Zero-latency fast-path for unmistakably in-domain hotel/booking utterances
+   * (ONLY evaluated after FAST_OFF_TOPIC_REGEX passes) — eliminates 800-1800ms LLM gating lag
+   * on routine hotel discovery, availability, pricing, policy, and reservation turns.
+   */
+  private static readonly FAST_HOSPITALITY_REGEX =
+    /\b(hotel|hotels|stay|stays|property|properties|resort|resorts|villa|villas|boutique|apartment|apartments|dorm|dorms|ryokan|penthouse|lodge|glamping|room|rooms|suite|suites|pod|pods|bed|beds|book|booking|reserve|reservation|reservations|cancel|cancellation|check[\s-]?in|check[\s-]?out|available|availability|price|prices|pricing|rate|rates|quote|night|nights|guest|guests|adult|adults|child|children|pool|spa|breakfast|parking|wifi|wi-fi|pet|pets|smoking|laundry|amenities|amenity|policy|policies|promo|discount|voucher|reference|bk-|lahore|karachi|islamabad|hunza|skardu|gwadar|peshawar|dubai|tokyo|bali|saudi|istanbul|london|grand\s+heritage|milli|gulberg|burj|shinjuku|ubud|al\s*ula|serene|margalla|mayfair|bosphorus)\b|@[a-z0-9.-]+\.[a-z]{2,}/i;
+
+  /**
    * Ultra-low-latency domain classifier dedicated to live WebRTC voice turns.
-   * Outputs only `{"ok":true|false}` (~4 tokens) instead of full query-rewriting JSON,
-   * cutting voice turn gating latency by 4–6x.
+   * Zero-ms regex fast-paths handle clear hospitality & clear off-topic turns instantly;
+   * ambiguous inputs fall back to a ~4-token gpt-4o-mini classifier.
    */
   public static async classifyVoiceTurn(
     rawQuery: string,
@@ -52,10 +67,28 @@ export class PreflightService {
       return { allowed: false, route: 'OUT_OF_SCOPE', refusalText: DEFAULT_OUT_OF_SCOPE_MESSAGE };
     }
 
+    // 1. Instant 0ms block for obvious off-topic subjects (checked FIRST so mixed prompts can't slip through)
+    if (this.FAST_OFF_TOPIC_REGEX.test(trimmed)) {
+      return {
+        allowed: false,
+        route: 'OUT_OF_SCOPE',
+        refusalText: DEFAULT_OUT_OF_SCOPE_MESSAGE,
+      };
+    }
+
+    // 2. Instant 0ms pass for short greetings/confirmations
     if (trimmed.length <= 42 && this.FAST_CONVERSATIONAL_REGEX.test(trimmed)) {
       return {
         allowed: true,
         route: history.length > 0 ? 'PROPERTY_INQUIRY' : 'SMALL_TALK',
+      };
+    }
+
+    // 3. Instant 0ms pass for unmistakable hospitality / hotel booking turns
+    if (this.FAST_HOSPITALITY_REGEX.test(trimmed)) {
+      return {
+        allowed: true,
+        route: 'PROPERTY_INQUIRY',
       };
     }
 

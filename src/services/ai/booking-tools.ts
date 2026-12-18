@@ -721,13 +721,23 @@ export const executeReservationTool = tool(
         bookingId: booking._id.toString(),
         bookingReference: booking.bookingReference,
         status: booking.status,
+        propertyId: property._id.toString(),
         propertyName: property.name,
+        roomTypeId: roomType._id.toString(),
         roomTypeName: roomType.name,
         checkIn: dIn.toISOString().split('T')[0],
         checkOut: dOut.toISOString().split('T')[0],
         nights,
-        guestName: guest.fullName,
-        guestEmail: guest.email,
+        rooms: roomCount,
+        adults: adultCount,
+        children: childCount,
+        guestName: booking.guest.fullName,
+        guestEmail: booking.guest.email,
+        guestPhone: booking.guest.phone,
+        specialRequests: booking.specialRequests || '',
+        subtotal: pricing.roomTotal,
+        discount: pricing.discount || 0,
+        taxAmount: pricing.taxes || 0,
         totalAmount: pricing.totalAmount,
         currency: pricing.currency,
         voucherUrl: `/guest/bookings/${booking._id}/voucher`,
@@ -928,6 +938,180 @@ export const cancelReservationTool = tool(
 );
 
 /**
+ * 8. Prepare Editable Booking Details Popup (Voice & Interactive Checkout)
+ * Deterministically validates room availability & exact pricing, pre-fills guest profile details,
+ * and signals the UI to open an editable Guest Details confirmation modal (Name, Email, Phone)
+ * so guests never have to spell emails/phone numbers aloud over speech-to-text.
+ */
+export const prepareBookingDetailsTool = tool(
+  async ({
+    propertyIdOrName,
+    roomTypeId,
+    checkIn,
+    checkOut,
+    adults,
+    children,
+    rooms,
+    promoCode,
+    specialRequests,
+    guest,
+  }) => {
+    try {
+      const property = await resolveProperty(propertyIdOrName);
+      if (!property) {
+        return JSON.stringify({ error: `Property not found for identifier "${propertyIdOrName}".` });
+      }
+      if (property.status !== 'PUBLISHED') {
+        return JSON.stringify({ error: `"${property.name}" is currently not accepting bookings.` });
+      }
+
+      const hotel = await HotelAccount.findById(property.hotelAccountId).lean();
+      if (!hotel || hotel.status !== 'ACTIVE') {
+        return JSON.stringify({ error: `"${property.name}" is currently not accepting bookings.` });
+      }
+
+      const dIn = normalizeDate(checkIn);
+      const dOut = normalizeDate(checkOut);
+      const today = normalizeDate(new Date());
+      if (isNaN(dIn.getTime()) || isNaN(dOut.getTime())) {
+        return JSON.stringify({ error: 'Invalid check-in or check-out date format. Please use YYYY-MM-DD.' });
+      }
+      if (dIn < today) {
+        return JSON.stringify({
+          error: `Check-in date (${dIn.toISOString().split('T')[0]}) cannot be in the past. Please confirm upcoming dates.`,
+        });
+      }
+      if (dOut <= dIn) {
+        return JSON.stringify({ error: 'Check-out date must be strictly after check-in date.' });
+      }
+      const nights = Math.round((dOut.getTime() - dIn.getTime()) / (1000 * 60 * 60 * 24));
+
+      let roomType = null;
+      if (roomTypeId && Types.ObjectId.isValid(roomTypeId)) {
+        roomType = await RoomType.findOne({ _id: roomTypeId, propertyId: property._id, isActive: true }).lean();
+      }
+      if (!roomType && roomTypeId) {
+        roomType = await RoomType.findOne({
+          propertyId: property._id,
+          isActive: true,
+          name: new RegExp(roomTypeId.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
+        }).lean();
+      }
+      if (!roomType) {
+        roomType = await RoomType.findOne({ propertyId: property._id, isActive: true })
+          .sort({ basePricePerNight: 1 })
+          .lean();
+      }
+      if (!roomType) {
+        return JSON.stringify({ error: `No active room type found matching "${roomTypeId}" for ${property.name}.` });
+      }
+
+      const roomCount = Math.max(1, rooms || 1);
+      const adultCount = Math.max(1, adults || 1);
+      const childCount = Math.max(0, children || 0);
+      const maxAdults = (roomType.maxOccupancy?.adults || 2) * roomCount;
+      const maxChildren = (roomType.maxOccupancy?.children || 0) * roomCount;
+      const totalCapacity = maxAdults + maxChildren;
+      if (adultCount > maxAdults || adultCount + childCount > totalCapacity) {
+        return JSON.stringify({
+          error: `Requested guests (${adultCount} adults, ${childCount} children) exceed maximum capacity of ${totalCapacity} guests (${maxAdults} adults max) for ${roomCount} "${roomType.name}" room(s).`,
+        });
+      }
+
+      const avail = await checkAvailability({
+        roomTypeId: roomType._id,
+        propertyId: property._id,
+        checkIn,
+        checkOut,
+        requestedRooms: roomCount,
+      });
+      if (!avail.isAvailable) {
+        return JSON.stringify({
+          error: `Insufficient availability for ${roomType.name} between ${checkIn} and ${checkOut}. Please select another room or dates.`,
+        });
+      }
+
+      const pricing = await calculateStayPricing({
+        roomTypeId: roomType._id,
+        hotelAccountId: property.hotelAccountId,
+        checkIn,
+        checkOut,
+        rooms: roomCount,
+        promoCode,
+      });
+
+      // Pre-fill guest details from authenticated account when not explicitly provided
+      const authCtx = getBookingAuthContext();
+      let dbUser: any = null;
+      if (authCtx?.id && Types.ObjectId.isValid(authCtx.id)) {
+        dbUser = await User.findById(authCtx.id).select('fullName email phone').lean();
+      }
+
+      const bookingDraft = {
+        propertyId: property._id.toString(),
+        propertyName: property.name,
+        propertyCity: property.address?.city || '',
+        roomTypeId: roomType._id.toString(),
+        roomTypeName: roomType.name,
+        checkIn: dIn.toISOString().split('T')[0],
+        checkOut: dOut.toISOString().split('T')[0],
+        nights,
+        rooms: roomCount,
+        adults: adultCount,
+        children: childCount,
+        promoCode: pricing.promoCode || promoCode || '',
+        specialRequests: specialRequests || '',
+        pricing: {
+          subtotal: pricing.roomTotal,
+          discount: pricing.discount || 0,
+          taxAmount: pricing.taxes || 0,
+          totalAmount: pricing.totalAmount,
+          currency: pricing.currency,
+        },
+        guest: {
+          fullName: (guest?.fullName || dbUser?.fullName || authCtx?.fullName || '').trim(),
+          email: (guest?.email || dbUser?.email || authCtx?.email || '').trim(),
+          phone: (guest?.phone || dbUser?.phone || '').trim(),
+        },
+      };
+
+      return JSON.stringify({
+        success: true,
+        uiAction: 'OPEN_BOOKING_DETAILS',
+        bookingDraft,
+        message: `Opened the editable Booking Details popup on the guest's screen for ${roomType.name} at ${property.name} (${bookingDraft.checkIn} to ${bookingDraft.checkOut}, total ${pricing.currency} ${pricing.totalAmount.toLocaleString()}). Briefly tell the guest to review or edit their name, email, and phone number in the popup and tap Confirm to submit their reservation.`,
+      });
+    } catch (err: any) {
+      return JSON.stringify({ error: err.message || 'Failed to prepare booking details popup.' });
+    }
+  },
+  {
+    name: 'prepare_booking_details',
+    description:
+      'Opens an interactive editable Booking Details popup on the user screen (pre-filled with verified stay dates, exact live total price, and editable Name, Email, and Phone fields) once the guest chooses a hotel, room, and dates to book. Always prefer calling this during voice calls instead of asking the guest to spell out email and phone aloud.',
+    schema: z.object({
+      propertyIdOrName: z.string().describe('Property name, slug, or ID'),
+      roomTypeId: z.string().describe('Selected RoomType ID or exact room name'),
+      checkIn: z.string().describe('Check-in date in YYYY-MM-DD'),
+      checkOut: z.string().describe('Check-out date in YYYY-MM-DD'),
+      adults: z.number().int().min(1).default(1),
+      children: z.number().int().min(0).default(0),
+      rooms: z.number().int().min(1).default(1),
+      promoCode: z.string().optional(),
+      specialRequests: z.string().optional(),
+      guest: z
+        .object({
+          fullName: z.string().optional(),
+          email: z.string().optional(),
+          phone: z.string().optional(),
+        })
+        .optional()
+        .describe('Any guest contact details already spoken (missing fields are auto-filled from their profile)'),
+    }),
+  }
+);
+
+/**
  * Exported Array of All Approved Booking Tools
  */
 export const bookingTools = [
@@ -935,6 +1119,7 @@ export const bookingTools = [
   askPropertyPoliciesRAGTool,
   checkRoomAvailabilityTool,
   calculateStayQuoteTool,
+  prepareBookingDetailsTool,
   executeReservationTool,
   lookupReservationTool,
   cancelReservationTool,

@@ -153,6 +153,7 @@ export class VoiceRealtimeService {
         session: {
           type: 'realtime',
           model,
+          output_modalities: ['audio'],
           instructions,
           tools,
           tool_choice: 'auto',
@@ -266,13 +267,21 @@ export class VoiceRealtimeService {
     const outputStr = typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
 
     let bookingAction: {
-      type: 'ROOMS_AVAILABLE' | 'QUOTE_GENERATED' | 'BOOKING_CONFIRMED' | 'BOOKING_CANCELLED' | 'GENERAL';
+      type:
+        | 'ROOMS_AVAILABLE'
+        | 'QUOTE_GENERATED'
+        | 'BOOKING_DETAILS_REQUIRED'
+        | 'BOOKING_CONFIRMED'
+        | 'BOOKING_CANCELLED'
+        | 'GENERAL';
       data?: any;
     } = { type: 'GENERAL' };
 
     try {
       const parsedOut = JSON.parse(outputStr);
-      if (params.toolName === 'execute_reservation' && parsedOut?.success) {
+      if (params.toolName === 'prepare_booking_details' && parsedOut?.success && parsedOut?.bookingDraft) {
+        bookingAction = { type: 'BOOKING_DETAILS_REQUIRED', data: parsedOut.bookingDraft };
+      } else if (params.toolName === 'execute_reservation' && parsedOut?.success) {
         bookingAction = { type: 'BOOKING_CONFIRMED', data: parsedOut };
       } else if (params.toolName === 'cancel_reservation' && parsedOut?.success) {
         bookingAction = { type: 'BOOKING_CANCELLED', data: parsedOut };
